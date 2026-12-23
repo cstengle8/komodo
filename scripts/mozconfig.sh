@@ -22,6 +22,8 @@ ac_add_options --disable-crashreporter
 ac_add_options --disable-default-browser-agent
 ac_add_options --with-ccache=sccache
 export MOZILLA_OFFICIAL=1
+export MOZ_SOURCE_REPO=https://github.com/mozilla-firefox/firefox
+export MOZ_SOURCE_CHANGESET=$(git rev-parse HEAD)
 # Only extensions signed by Mozilla can be installed, same as real Firefox.
 export MOZ_REQUIRE_SIGNING=1
 
