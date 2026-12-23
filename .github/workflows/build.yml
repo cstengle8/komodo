@@ -1,0 +1,272 @@
+name: Build browser
+
+on:
+  schedule:
+    - cron: "23 5,17 * * *" # look for a new Firefox twice a day
+  push:
+    branches: [main]
+    paths: ["branding/**", "theme/**", "settings/**", "scripts/**", "config.env", ".github/workflows/build.yml"]
+  workflow_dispatch:
+    inputs:
+      attempt:
+        description: Leave at 1
+        default: "1"
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: build
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      tag: ${{ steps.find.outputs.tag }}
+      version: ${{ steps.find.outputs.version }}
+      release: ${{ steps.decide.outputs.release }}
+      name: ${{ steps.find.outputs.name }}
+      short: ${{ steps.find.outputs.short }}
+      bin: ${{ steps.find.outputs.bin }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Repo must be public
+        if: github.event.repository.private
+        run: |
+          echo "::error::Make this repo public (Settings > General > Danger Zone). Private repos get machines too small to build Firefox, and installed browsers can't download updates from them."
+          exit 1
+      - id: find
+        run: |
+          set -a; . ./config.env; set +a
+          { echo "name=$NAME"; echo "short=$SHORT"; echo "bin=$BIN"; } >> "$GITHUB_OUTPUT"
+          bash scripts/find_firefox.sh | tee -a "$GITHUB_OUTPUT"
+      - id: decide
+        env:
+          VERSION: ${{ steps.find.outputs.version }}
+        run: |
+          last=$(cat last-built.txt 2>/dev/null || true)
+          echo "Newest Firefox: $VERSION. Last built: ${last:-nothing yet}."
+          if [ "$GITHUB_EVENT_NAME" != schedule ] || [ "$VERSION" != "$last" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "release=v$VERSION-$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+      - name: Warn when Mozilla starts a newer long-term line
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEWEST: ${{ steps.find.outputs.newest_major }}
+        run: |
+          . ./config.env
+          title="Firefox $NEWEST is the new long-term version"
+          if [ "$NEWEST" -gt "$ESR_MAJOR" ] && [ -z "$(gh issue list --state all --limit 200 --json title --jq ".[] | select(.title == \"$title\") | .title")" ]; then
+            bash scripts/alert.sh "$title" "You're on $ESR_MAJOR, which keeps getting security fixes for a few more months and then stops. Before that, change ESR_MAJOR in config.env to $NEWEST. The theme will probably need touching up, so try the build before sharing it."
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 358
+    outputs:
+      done: ${{ steps.compile.outputs.done }}
+    env:
+      SHORT: ${{ needs.check.outputs.short }}
+      NAME: ${{ needs.check.outputs.name }}
+      BIN: ${{ needs.check.outputs.bin }}
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      RELEASE: ${{ needs.check.outputs.release }}
+      ATTEMPT: ${{ inputs.attempt || '1' }}
+      SCCACHE_DIR: /home/runner/sccache
+      SCCACHE_CACHE_SIZE: 5G
+      SCCACHE_IDLE_TIMEOUT: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: repo
+      - name: Make room
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /opt/google /opt/microsoft /opt/az /usr/lib/google-cloud-sdk /usr/lib/jvm /usr/local/aws-cli /usr/local/julia*
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          sudo fallocate -l 8G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 >/dev/null && sudo swapon /swap2 || true
+          echo "OBJ=$HOME/obj" >> "$GITHUB_ENV"
+          df -h / ; free -g
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq librsvg2-bin python3-pil python3-yaml msitools xz-utils
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/sccache
+          key: sccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: sccache-
+      - name: Get Firefox
+        run: git clone -q --depth 1 -b "$TAG" https://github.com/mozilla-firefox/firefox "$HOME/firefox"
+      - name: Turn it into this browser
+        run: /usr/bin/python3 repo/scripts/apply.py "$HOME/firefox" "$GITHUB_REPOSITORY"
+      - name: Set up the compilers
+        env:
+          SAFEBROWSING_KEY: ${{ secrets.SAFEBROWSING_KEY }}
+        run: |
+          cd "$HOME/firefox"
+          # Use the same Rust as Mozilla does for this version.
+          rust=$(/usr/bin/python3 "$GITHUB_WORKSPACE/repo/scripts/rust_version.py" taskcluster/kinds/toolchain/rust.yml)
+          rustup toolchain install "$rust" --profile minimal --target x86_64-pc-windows-msvc
+          rustup default "$rust"
+          bash "$GITHUB_WORKSPACE/repo/scripts/mozconfig.sh" > "$HOME/mozconfig"
+          echo "MOZCONFIG=$HOME/mozconfig" >> "$GITHUB_ENV"
+          export MOZCONFIG="$HOME/mozconfig"
+          ./mach --no-interactive bootstrap --application-choice browser
+          ./mach configure
+          df -h /
+      - name: Compile
+        id: compile
+        run: |
+          cd "$HOME/firefox"
+          code=0
+          timeout --signal=INT --kill-after=120 285m ./mach build || code=$?
+          "$HOME/.mozbuild/sccache/sccache" --show-stats || true
+          "$HOME/.mozbuild/sccache/sccache" --stop-server || true
+          if [ "$code" = 0 ]; then
+            echo "done=true" >> "$GITHUB_OUTPUT"
+          elif [ "$code" = 124 ] || [ "$code" = 137 ]; then
+            echo "Ran out of time. What finished is saved, so the next try starts further along."
+          else
+            exit "$code"
+          fi
+      - name: Save finished work for next time
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/sccache
+          key: sccache-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Out of time, go again
+        if: steps.compile.outcome == 'success' && steps.compile.outputs.done != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$ATTEMPT" -ge 3 ]; then
+            echo "::error::Still not finished after 3 tries."
+            exit 1
+          fi
+          gh workflow run build.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f attempt=$((ATTEMPT + 1))
+      - name: Package
+        if: steps.compile.outputs.done == 'true'
+        run: |
+          cd "$HOME/firefox"
+          ./mach package
+          mkdir -p "$HOME/out"
+          cp "$OBJ"/dist/install/sea/*.installer.exe "$HOME/out/$BIN-setup.exe" 2>/dev/null || cp "$OBJ"/dist/*.installer.exe "$HOME/out/$BIN-setup.exe"
+          MAR="$OBJ/dist/host/bin/mar" MOZ_PRODUCT_VERSION="$VERSION" MAR_CHANNEL_ID="$BIN-release" \
+            bash tools/update-packaging/make_full_update.sh "$HOME/out/$BIN.mar" "$OBJ/dist/$BIN"
+          python3 "$GITHUB_WORKSPACE/repo/scripts/make_update_xml.py" "$HOME/out/$BIN.mar" "$OBJ/dist/$BIN/platform.ini" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE/$BIN.mar" "$HOME/out/update.xml"
+          ls -la "$HOME/out"
+      - uses: actions/upload-artifact@v4
+        if: steps.compile.outputs.done == 'true'
+        with:
+          name: browser
+          path: /home/runner/out
+          retention-days: 7
+
+  test:
+    needs: [check, build]
+    if: needs.build.outputs.done == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      NAME: ${{ needs.check.outputs.name }}
+      BIN: ${{ needs.check.outputs.bin }}
+      VERSION: ${{ needs.check.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: browser
+      - name: Install it and open a page
+        run: |
+          Start-Process ".\$env:BIN-setup.exe" -ArgumentList "/S" -Wait
+          $dir = "$env:LOCALAPPDATA\Programs\$env:NAME"
+          $exe = "$dir\$env:BIN.exe"
+          if (-not (Test-Path $exe)) { throw "The installer didn't create $exe" }
+          if (-not (Select-String -Quiet -SimpleMatch "Version=$env:VERSION" "$dir\application.ini")) { throw "Wrong version installed" }
+          if (-not (Test-Path "$dir\distribution\policies.json")) { throw "Default settings are missing" }
+          "<title>t</title><body style='background:#0a0'><h1>It works" | Set-Content "$pwd\t.html"
+          Start-Process $exe -ArgumentList "--headless","--profile","`"$pwd\p1`"","--screenshot","`"$pwd\page.png`"","file:///$($pwd.Path.Replace('\','/'))/t.html"
+          foreach ($i in 1..60) { if (Test-Path page.png) { break }; Start-Sleep 2 }
+          if (-not (Test-Path page.png)) { throw "The browser started but never drew a page" }
+          Write-Host "Installed, started and drew a page."
+      - name: Take a picture of the window
+        continue-on-error: true
+        run: |
+          Start-Process "$env:LOCALAPPDATA\Programs\$env:NAME\$env:BIN.exe"
+          Start-Sleep 45
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$pwd\window.png")
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: "*.png"
+          if-no-files-found: ignore
+
+  publish:
+    needs: [check, build, test]
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NAME: ${{ needs.check.outputs.name }}
+      BIN: ${{ needs.check.outputs.bin }}
+      VERSION: ${{ needs.check.outputs.version }}
+      RELEASE: ${{ needs.check.outputs.release }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - uses: actions/download-artifact@v5
+        with:
+          name: browser
+          path: out
+      - name: Publish the update
+        run: |
+          gh release create "$RELEASE" "out/$BIN-setup.exe" "out/$BIN.mar" out/update.xml --target "$GITHUB_SHA" --latest \
+            --title "$NAME $VERSION" \
+            --notes "Built from Firefox $VERSION ESR. New here? Download **$BIN-setup.exe**. Already installed? It updates itself."
+          echo "$VERSION" > last-built.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add last-built.txt
+          git commit --allow-empty -m "Built $VERSION"
+          git push || { git pull --rebase && git push; }
+          # Clear the alarm, if there was one.
+          for n in $(gh issue list --state open --limit 100 --json number,title --jq '.[] | select(.title == "Browser build failed") | .number'); do
+            gh issue close "$n" --comment "Fixed: $NAME $VERSION is out."
+          done
+
+  alert:
+    needs: [check, build, test, publish]
+    if: failure()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULTS: "check: ${{ needs.check.result }}, build: ${{ needs.build.result }}, test: ${{ needs.test.result }}, publish: ${{ needs.publish.result }}"
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          bash scripts/alert.sh "Browser build failed" "The build for Firefox ${VERSION:-?} didn't make it ($RESULTS). Everyone keeps the version they have, which means no new security fixes until this is sorted. Log: $RUN"
