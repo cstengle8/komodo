@@ -1,0 +1,9 @@
+komodo-theme-group =
+    .label = %NAME% theme
+    .description = Sets the home page, tabs, toolbar and menus. Light or dark follows Windows.
+komodo-theme-pond =
+    .label = Pond
+komodo-theme-ink =
+    .label = Ink
+komodo-theme-still =
+    .label = Still water

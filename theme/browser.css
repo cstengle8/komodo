@@ -1,0 +1,293 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+/* Modern layout, real glass. The frame carries a soft ribbon backdrop, and
+ * everything on it is a pane of glass: blurred behind, bright along the edges.
+ * Change the colors right here. */
+
+:root {
+  --kd-backdrop: url("chrome://browser/skin/komodo/glass-light.webp");
+  --kd-frame: #e6ebee;
+  --kd-frame-inactive: #eef1f3;
+  --kd-tint: rgb(240 244 246 / .30);
+  --kd-text: #15212a;
+  --kd-line: rgb(20 45 60 / .14);
+  --kd-hover: rgb(255 255 255 / .50);
+  --kd-press: rgb(255 255 255 / .75);
+  --kd-pane: rgb(255 255 255 / .26);
+  --kd-pane-edge: inset 0 1px 0 rgb(255 255 255 / .85), inset 1px 0 0 rgb(255 255 255 / .4), inset 0 0 0 .5px rgb(20 45 60 / .10);
+  --kd-glass: linear-gradient(rgb(255 255 255 / .92), rgb(255 255 255 / .58) 50%, rgb(255 255 255 / .76));
+  --kd-glass-edge: inset 0 1px 0 #fff, inset 1px 0 0 rgb(255 255 255 / .8), inset -1px 0 0 rgb(255 255 255 / .5), inset 0 -8px 10px -9px rgb(40 150 150 / .35), 0 0 0 .5px rgb(20 45 60 / .20), 0 2px 7px rgb(20 45 60 / .16);
+  --kd-field: rgb(255 255 255 / .62);
+  --kd-field-solid: #ffffff;
+  --kd-panel: #f1f5f6;
+  --kd-panel-tint: rgb(246 249 250 / .62);
+  --kd-accent: #17897b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --kd-backdrop: url("chrome://browser/skin/komodo/glass-dark.webp");
+    --kd-frame: #0d1417;
+    --kd-frame-inactive: #12191c;
+    --kd-tint: rgb(8 14 17 / .28);
+    --kd-text: #eef4f5;
+    --kd-line: rgb(190 235 240 / .16);
+    --kd-hover: rgb(210 240 245 / .13);
+    --kd-press: rgb(210 240 245 / .22);
+    --kd-pane: rgb(150 195 205 / .07);
+    --kd-pane-edge: inset 0 1px 0 rgb(215 245 250 / .20), inset 1px 0 0 rgb(215 245 250 / .07), inset 0 0 0 .5px rgb(215 245 250 / .10);
+    --kd-glass: linear-gradient(rgb(205 238 245 / .30), rgb(170 215 225 / .13) 50%, rgb(180 225 235 / .20));
+    --kd-glass-edge: inset 0 1px 0 rgb(235 252 255 / .62), inset 1px 0 0 rgb(235 252 255 / .24), inset -1px 0 0 rgb(235 252 255 / .14), inset 0 -1px 0 rgb(235 252 255 / .16), inset 0 -9px 11px -9px rgb(110 235 215 / .40), 0 2px 9px rgb(0 0 0 / .5);
+    --kd-field: rgb(4 10 13 / .46);
+    --kd-field-solid: #0f191d;
+    --kd-panel: #142024;
+    --kd-panel-tint: rgb(12 20 23 / .66);
+    --kd-accent: #6fe0c4;
+  }
+}
+
+/* The greyscale theme (Settings > Appearance > Komodo theme) */
+@media -moz-pref("komodo.theme", "ink") {
+  :root {
+    --kd-backdrop: url("chrome://browser/skin/komodo/glass-ink-light.webp");
+    --kd-frame: #ebebeb;
+    --kd-frame-inactive: #f1f1f1;
+    --kd-tint: rgb(243 243 243 / .30);
+    --kd-text: #1c1c1c;
+    --kd-line: rgb(30 30 30 / .16);
+    --kd-glass-edge: inset 0 1px 0 #fff, inset 1px 0 0 rgb(255 255 255 / .8), inset -1px 0 0 rgb(255 255 255 / .5), 0 0 0 .5px rgb(30 30 30 / .22), 0 2px 7px rgb(30 30 30 / .17);
+    --kd-panel: #f3f3f3;
+    --kd-panel-tint: rgb(248 248 248 / .62);
+    --kd-accent: #3a3a3a;
+  }
+}
+@media -moz-pref("komodo.theme", "ink") and (prefers-color-scheme: dark) {
+  :root {
+    --kd-backdrop: url("chrome://browser/skin/komodo/glass-ink-dark.webp");
+    --kd-frame: #111;
+    --kd-frame-inactive: #161616;
+    --kd-tint: rgb(11 11 11 / .28);
+    --kd-text: #f1f1f0;
+    --kd-line: rgb(235 235 235 / .16);
+    --kd-hover: rgb(240 240 240 / .13);
+    --kd-press: rgb(240 240 240 / .22);
+    --kd-pane: rgb(195 195 195 / .07);
+    --kd-pane-edge: inset 0 1px 0 rgb(245 245 245 / .20), inset 1px 0 0 rgb(245 245 245 / .07), inset 0 0 0 .5px rgb(245 245 245 / .10);
+    --kd-glass: linear-gradient(rgb(238 238 238 / .29), rgb(215 215 215 / .13) 50%, rgb(225 225 225 / .20));
+    --kd-glass-edge: inset 0 1px 0 rgb(252 252 252 / .62), inset 1px 0 0 rgb(252 252 252 / .24), inset -1px 0 0 rgb(252 252 252 / .14), inset 0 -1px 0 rgb(252 252 252 / .16), 0 2px 9px rgb(0 0 0 / .5);
+    --kd-field: rgb(6 6 6 / .46);
+    --kd-field-solid: #151515;
+    --kd-panel: #1a1a1a;
+    --kd-panel-tint: rgb(15 15 15 / .66);
+    --kd-accent: #e4e4e2;
+  }
+}
+
+/* Leave the colors alone if the user picks another theme or high contrast. */
+@media not (forced-colors) {
+  :root:not([lwtheme], [privatebrowsingmode]) {
+    --toolbox-background-color: var(--kd-frame) !important;
+    --toolbox-background-color-inactive: var(--kd-frame-inactive) !important;
+    --toolbox-text-color: var(--kd-text) !important;
+    --toolbox-text-color-inactive: var(--kd-text) !important;
+    --toolbar-background-color: transparent !important;
+    --toolbar-text-color: var(--kd-text) !important;
+    --tab-selected-textcolor: var(--kd-text) !important;
+    --toolbar-field-background-color: var(--kd-field) !important;
+    --toolbar-field-background-color-focus: var(--kd-field-solid) !important;
+    --toolbar-field-text-color: var(--kd-text) !important;
+    --toolbar-field-text-color-focus: var(--kd-text) !important;
+    --toolbarbutton-hover-background: var(--kd-hover) !important;
+    --toolbarbutton-active-background: var(--kd-press) !important;
+    --panel-background-color: var(--kd-panel) !important;
+
+    #navigator-toolbox {
+      /* same picture the new tab page uses, so the two line up */
+      background: linear-gradient(var(--kd-tint), var(--kd-tint)), var(--kd-backdrop) 0 0 / 100vw 100vh no-repeat, var(--kd-frame) !important;
+      border-bottom: 1px solid var(--kd-line) !important;
+    }
+    #navigator-toolbox:-moz-window-inactive {
+      background: linear-gradient(var(--kd-tint), var(--kd-tint)), var(--kd-backdrop) 0 0 / 100vw 100vh no-repeat, var(--kd-frame-inactive) !important;
+    }
+    #nav-bar,
+    #PersonalToolbar {
+      background: none !important;
+    }
+
+    #tabbrowser-tabs[orient="horizontal"] {
+      .tab-background {
+        background: var(--kd-pane) !important;
+        box-shadow: var(--kd-pane-edge) !important;
+        backdrop-filter: blur(9px) saturate(1.5);
+        transition: background-color .12s;
+      }
+      .tabbrowser-tab:hover > .tab-stack > .tab-background:not([selected], [multiselected]) {
+        background: var(--kd-hover) !important;
+      }
+      .tab-background:is([selected], [multiselected]) {
+        background: var(--kd-glass) !important;
+        box-shadow: var(--kd-glass-edge) !important;
+      }
+    }
+
+    /* Back and forward share one glass capsule */
+    #back-button > .toolbarbutton-icon,
+    #forward-button > .toolbarbutton-icon {
+      background: var(--kd-glass) !important;
+      box-shadow: var(--kd-glass-edge) !important;
+    }
+    #back-button:not([disabled]):hover > .toolbarbutton-icon,
+    #forward-button:not([disabled]):hover > .toolbarbutton-icon {
+      background: linear-gradient(var(--kd-press), var(--kd-press)), var(--kd-glass) !important;
+    }
+
+    .urlbar:not([open]) > .urlbar-background {
+      backdrop-filter: blur(12px) saturate(1.5);
+    }
+    .urlbar:not([focused]) > .urlbar-background {
+      border-color: transparent !important;
+      box-shadow: var(--kd-pane-edge) !important;
+    }
+    .urlbar[focused] > .urlbar-background {
+      border-color: transparent !important;
+      outline: 2px solid var(--kd-accent) !important;
+      outline-offset: -1px !important;
+    }
+
+    panel, menupopup {
+      --panel-background-color: var(--kd-panel) !important;
+      --panel-background: linear-gradient(var(--kd-panel-tint), var(--kd-panel-tint)), var(--kd-backdrop) center / cover, var(--kd-panel) !important;
+      --panel-text-color: var(--kd-text) !important;
+      --panel-border-color: var(--kd-line) !important;
+      --panel-border-radius: 12px !important;
+    }
+    :is(panel, menupopup)::part(content) {
+      background: linear-gradient(var(--kd-panel-tint), var(--kd-panel-tint)), var(--kd-backdrop) 30% 0 / 1500px auto, var(--kd-panel) !important;
+      box-shadow: var(--kd-pane-edge), var(--panel-box-shadow, none) !important;
+    }
+  }
+}
+
+/* ---- Layout ------------------------------------------------------------- */
+
+:root {
+  --urlbar-container-height: 40px !important;
+  --urlbar-min-height: 30px !important;
+  --toolbarbutton-inner-padding: 7px !important;
+  --toolbarbutton-border-radius: 15px !important;
+}
+
+#tabbrowser-tabs[orient="horizontal"] {
+  --tab-min-height: 30px !important;
+  --tab-block-margin: 5px !important;
+  border-inline-start: 0 !important;
+  padding-inline-start: 2px !important;
+  --tab-overflow-clip-margin: 0px;
+  margin-inline-start: 0 !important;
+
+  /* the thin divider Firefox draws before the first tab */
+  &::before {
+    border: 0 !important;
+  }
+  .tab-background {
+    border: 0 !important;
+    outline: none !important;
+    border-radius: 15px !important;
+    margin-block: 6px 2px !important;
+  }
+  .tab-content {
+    padding-inline: 13px 9px !important;
+    padding-top: 4px !important;
+  }
+}
+
+/* Address bar: a pill centered in the window, not wall to wall */
+.urlbar-background {
+  border-radius: 15px !important;
+}
+#urlbar-container {
+  max-width: 780px;
+}
+#back-button {
+  padding-inline-end: 0 !important;
+}
+#back-button > .toolbarbutton-icon {
+  border-start-end-radius: 0 !important;
+  border-end-end-radius: 0 !important;
+}
+#forward-button {
+  padding-inline-start: 0 !important;
+}
+#forward-button > .toolbarbutton-icon {
+  border-start-start-radius: 0 !important;
+  border-end-start-radius: 0 !important;
+}
+
+/* Hide the Firefox View button; the page itself is still at about:firefoxview. */
+#firefox-view-button {
+  display: none !important;
+}
+
+/* ---- Menu button: the logo, left of the tabs ----------------------------- */
+
+/* Horizontal tabs only: with vertical tabs there is no tab strip to sit in,
+ * so the button stays at the end of the toolbar where Firefox puts it. */
+@media not -moz-pref("sidebar.verticalTabs") {
+  :root:not([chromehidden~="toolbar"], [inDOMFullscreen]) {
+    #navigator-toolbox {
+      position: relative;
+    }
+    #nav-bar {
+      position: static !important;
+    }
+    #PanelUI-button {
+      position: absolute !important;
+      inset: 0 auto auto 0;
+      z-index: 4;
+      margin: 0 !important;
+      padding: 0 !important;
+      border: 0 !important;
+    }
+    #PanelUI-menu-button {
+      padding: 0 !important;
+      margin: 0 !important;
+    }
+    #PanelUI-menu-button > .toolbarbutton-badge-stack {
+      width: 46px !important;
+      height: 42px !important;
+      padding: 4px 0 0 4px !important;
+      background: none !important;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #PanelUI-menu-button > .toolbarbutton-badge-stack > .toolbarbutton-icon {
+      content: url("chrome://browser/skin/komodo/icon.svg") !important;
+      width: 27px !important;
+      height: 27px !important;
+      padding: 0 !important;
+      margin: 0 !important;
+      background: none !important;
+      fill: none !important;
+      transition: scale .12s;
+    }
+    #PanelUI-menu-button:hover > .toolbarbutton-badge-stack > .toolbarbutton-icon {
+      scale: 1.08;
+    }
+    #PanelUI-menu-button:is([open], :active) > .toolbarbutton-badge-stack > .toolbarbutton-icon {
+      scale: .95;
+    }
+    #TabsToolbar .toolbar-items {
+      padding-inline-start: 46px;
+    }
+    #TabsToolbar > .titlebar-spacer[type="pre-tabs"] {
+      display: none;
+    }
+    /* With the classic menu bar showing, the logo moves up a row. */
+    #toolbar-menubar:not([autohide="true"], [inactive]) #menubar-items {
+      padding-inline-start: 46px;
+    }
+  }
+}
