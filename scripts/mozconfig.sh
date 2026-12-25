@@ -24,6 +24,9 @@ ac_add_options --with-ccache=sccache
 export MOZILLA_OFFICIAL=1
 export MOZ_SOURCE_REPO=https://github.com/mozilla-firefox/firefox
 export MOZ_SOURCE_CHANGESET=$(git rev-parse HEAD)
+# One time stamp for the whole build. Without this, packaging stamps the update
+# later than the program, and browsers keep "updating" to the version they have.
+mk_add_options "export MOZ_BUILD_DATE=$(date -u +%Y%m%d%H%M%S)"
 # Only extensions signed by Mozilla can be installed, same as real Firefox.
 export MOZ_REQUIRE_SIGNING=1
 
