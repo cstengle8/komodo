@@ -235,6 +235,9 @@ def sidebar():
     if there.exists():
         shutil.rmtree(there)
     shutil.copytree(here, there)
+    # The note editor borrows the code editor Firefox carries for its developer tools.
+    if not (SRC / "devtools/client/shared/sourceeditor/codemirror6/codemirror6.bundle.mjs").exists():
+        sys.exit("PATCH FAILED: Firefox's built-in code editor moved, and Notes needs it")
     files = sorted(f.relative_to(here).as_posix() for f in here.rglob("*") if f.is_file())
     anchor = "        content/browser/browser-a11yUtils.js          (content/browser-a11yUtils.js)\n"
     edit("browser/base/jar.mn", anchor, anchor + "".join(f"        content/browser/komodo/{f} (content/komodo/{f})\n" for f in files))

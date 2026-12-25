@@ -13,6 +13,7 @@ const titleOf = rel => rel.slice(rel.lastIndexOf("/") + 1).replace(/\.md$/i, "")
 export class NotesView {
   rel = null;
   editing = false;
+  reading = Services.prefs.getBoolPref("komodo.notes.reading", false);
   back = [];
   opened = new Set(JSON.parse(Services.prefs.getStringPref(pref, "[]")));
   id = {}; // marks our own edits
@@ -41,7 +42,7 @@ export class NotesView {
       onkeydown: e => {
         if (e.key == "Enter") {
           e.preventDefault();
-          this.editing ? this.area.focus() : this.title.blur();
+          this.editing ? this.ed.focus() : this.title.blur();
         } else if (e.key == "Escape") {
           this.title.value = titleOf(this.rel);
           this.title.blur();
@@ -49,25 +50,25 @@ export class NotesView {
       },
       onchange: () => this.retitle() });
     this.where = h("div", { class: "where" });
-    this.flip = button("edit", "Edit (Ctrl+E)", () => this.setEditing(!this.editing));
-    this.area = h("textarea", { "aria-label": "Note", spellcheck: Services.prefs.getBoolPref("komodo.notes.spellcheck", false),
-      oninput: () => { this.push(); this.suggest(); },
-      onkeydown: e => this.key(e),
-      onpaste: e => this.paste(e),
-      onblur: () => setTimeout(() => this.hints.remove(), 150) });
-    this.hints = h("div", { class: "menu hints", role: "listbox" });
+    this.flip = button("edit", "Edit (Ctrl+E)", () => this.setEditing(!this.editing, true));
+    this.sum = button("math", "Equation (Ctrl+M)", e => menu(e.currentTarget, [
+      { label: "In the text  (Ctrl+M)", run: () => this.ed.equation(false) },
+      { label: "On its own line  (Ctrl+Shift+M)", run: () => this.ed.equation(true) },
+    ]), { class: "ib sum" });
     this.page = h("article", { class: "page", onclick: e => this.click(e), onauxclick: e => this.click(e),
       onkeydown: e => e.key == "Enter" && e.target.localName == "a" && this.click(e),
-      ondblclick: e => !e.target.closest("a, input, pre, math") && this.readable && this.setEditing(true) });
-    this.refs = h("footer", { class: "refs", onclick: e => this.click(e) });
-    this.scroll = h("div", { class: "scroll", tabindex: "-1" }, this.page, this.refs);
+      ondblclick: e => !e.target.closest("a, input, pre") && this.readable && this.setEditing(true, true) });
+    this.refs = h("details", { class: "refs", onclick: e => this.click(e) });
+    this.scroll = h("div", { class: "scroll", tabindex: "-1" }, this.page);
+    this.body = h("div", { class: "body" }, this.scroll);
     this.main = h("section", { class: "main" },
       h("div", { class: "tools" },
         button("back", "Back to the list", () => this.goBack(), { class: "ib back" }),
         h("div", { class: "head" }, this.title, this.where),
+        this.sum,
         this.flip,
         button("more", "More", e => this.noteMenu(e.currentTarget))),
-      h("div", { class: "body" }, this.area, this.scroll));
+      this.body, this.refs);
     this.empty = h("section", { class: "main blank" }, h("p", {}, "Pick a note, or press Ctrl+N for a new one."));
     this.el = h("div", { class: "split notes" }, this.side, this.empty);
     addEventListener("keydown", e => this.el.isConnected && !document.querySelector("dialog[open]") && this.shortcut(e));
@@ -91,7 +92,7 @@ export class NotesView {
 
   shown() {
     if (this.main.isConnected && this.editing) {
-      this.area.focus();
+      this.ed.focus();
     } else if (!this.rel) {
       this.query.focus();
     }
@@ -246,7 +247,7 @@ export class NotesView {
   /** follow: came here through a link, so Back returns to where it was. */
   async open(rel, { heading = "", quiet = false, edit = null, follow = false } = {}) {
     try {
-      const doc = await Vault.open(rel);
+      const [doc] = await Promise.all([Vault.open(rel), this.editor()]);
       if (this.rel && this.rel != rel) {
         Vault.save(this.rel);
       }
@@ -257,21 +258,20 @@ export class NotesView {
       }
       this.rel = rel;
       this.readable = !doc.readonly;
-      this.area.value = doc.text;
-      this.area.readOnly = doc.readonly;
-      this.area.setSelectionRange(0, 0);
-      this.area.scrollTop = this.scroll.scrollTop = 0;
+      this.ed.load(doc.text, doc.readonly);
+      this.scroll.scrollTop = 0;
       this.head();
       this.main.isConnected || this.empty.replaceWith(this.main);
       this.el.classList.add("has-note");
       Services.prefs.setStringPref("komodo.notes.last", rel);
       this.main.classList.toggle("followed", !!this.back.length);
-      this.setEditing(edit ?? (this.readable && !doc.text.trim()), !quiet);
+      this.setEditing(edit ?? (!this.reading || !doc.text.trim()), false, !quiet);
       this.mark();
       if (doc.readonly) {
         toast("This file isn't plain UTF-8 text, so it's read-only here.");
       }
       if (heading) {
+        this.ed.jump(heading);
         const want = heading.trim().toLowerCase();
         [...this.page.querySelectorAll("h1,h2,h3,h4,h5,h6")].find(x => x.textContent.trim().toLowerCase() == want)?.scrollIntoView();
       }
@@ -310,17 +310,61 @@ export class NotesView {
 
   async reload() {
     const doc = await Vault.open(this.rel);
-    if (this.area.value != doc.text) {
-      const { selectionStart: s, scrollTop } = this.area;
-      this.area.value = doc.text;
-      this.area.setSelectionRange(s, s);
-      this.area.scrollTop = scrollTop;
-    }
+    this.ed.update(doc.text);
     this.draw();
   }
 
-  setEditing(on, focus = true) {
+  /** The live editor, made the first time a note is opened. */
+  editor() {
+    this.making ??= import("./editor.mjs").then(({ LiveEditor }) => {
+      const at = () => this.rel;
+      this.ed = new LiveEditor({
+        ...this.host(at),
+        names: () => {
+          const all = Vault.notes();
+          const count = new Map();
+          all.forEach(f => count.set(f.title, (count.get(f.title) ?? 0) + 1));
+          return all.sort((a, b) => b.mtime - a.mtime).filter(f => f.rel != this.rel)
+            .map(f => ({ title: f.title, dir: f.dir, insert: count.get(f.title) > 1 ? f.rel.replace(/\.md$/i, "") : f.title }));
+        },
+        follow: (data, e) => this.follow(data, e),
+        changed: text => Vault.edit(this.rel, text, this.id),
+        paste: e => this.paste(e),
+        menu: e => this.editMenu(e),
+      }, {
+        spellcheck: Services.prefs.getBoolPref("komodo.notes.spellcheck", false),
+        source: Services.prefs.getBoolPref("komodo.notes.source", false),
+      });
+      this.body.prepend(this.ed.dom);
+    });
+    return this.making;
+  }
+
+  /** What the drawing code needs to know about the notes around this one. */
+  host(at) {
+    return {
+      exists: t => !!Vault.resolve(t, at()),
+      picture: t => {
+        const r = Vault.resolve(t, at());
+        return r && !/\.md$/i.test(r) ? PathUtils.toFileURI(Vault.path(r)) : null;
+      },
+      embed: async t => {
+        const r = Vault.resolve(t, at());
+        if (!r || r == at()) {
+          throw new Error("missing");
+        }
+        return { text: (await Vault.open(r)).text, title: titleOf(r) };
+      },
+    };
+  }
+
+  /** chosen: the person flipped it, so new notes open the same way. */
+  setEditing(on, chosen = false, focus = true) {
     this.editing = on && this.readable;
+    if (chosen) {
+      this.reading = !this.editing;
+      Services.prefs.setBoolPref("komodo.notes.reading", this.reading);
+    }
     this.main.classList.toggle("editing", this.editing);
     this.flip.replaceChildren(icon(this.editing ? "read" : "edit"));
     this.flip.title = this.editing ? "Read (Ctrl+E)" : "Edit (Ctrl+E)";
@@ -328,49 +372,29 @@ export class NotesView {
     this.flip.disabled = !this.readable;
     this.draw();
     if (focus) {
-      (this.editing ? this.area : this.scroll).focus({ preventScroll: true });
+      this.editing ? this.ed.focus() : this.scroll.focus({ preventScroll: true });
     }
   }
-
-  push() {
-    Vault.edit(this.rel, this.area.value, this.id);
-    if (innerWidth > 1100) {
-      this.redraw();
-    }
-  }
-
-  redraw = debounce(() => this.draw(), 160);
 
   draw() {
-    const rel = this.rel;
+    const { rel } = this;
     if (!rel) {
       return;
     }
-    const host = {
-      exists: t => !!Vault.resolve(t, rel),
-      picture: t => {
-        const r = Vault.resolve(t, rel);
-        return r && !/\.md$/i.test(r) ? PathUtils.toFileURI(Vault.path(r)) : null;
-      },
-      embed: async t => {
-        const r = Vault.resolve(t, rel);
-        if (!r || r == rel) {
-          throw new Error("missing");
-        }
-        return { text: (await Vault.open(r)).text, title: titleOf(r) };
-      },
-    };
-    const top = this.scroll.scrollTop;
-    try {
-      this.page.replaceChildren(render(this.area.value, host));
-    } catch (e) {
-      console.error(e);
-      this.page.replaceChildren(h("pre", {}, this.area.value));
+    if (!this.editing) {
+      const text = this.ed.value;
+      const top = this.scroll.scrollTop;
+      try {
+        this.page.replaceChildren(render(text, this.host(() => rel)));
+      } catch (e) {
+        console.error(e);
+        this.page.replaceChildren(h("pre", {}, text));
+      }
+      if (!text.trim()) {
+        this.page.append(h("p", { class: "hint" }, "Empty note. Double-click to write."));
+      }
+      this.scroll.scrollTop = top;
     }
-    if (!this.area.value.trim()) {
-      this.page.append(h("p", { class: "hint" }, "Empty note. Double-click to write."));
-    }
-    this.scroll.scrollTop = top;
     this.backlinks(rel);
   }
 
@@ -380,7 +404,7 @@ export class NotesView {
       return;
     }
     this.refs.replaceChildren(...(list.length
-      ? [h("h2", {}, list.length == 1 ? "1 note links here" : `${list.length} notes link here`),
+      ? [h("summary", {}, list.length == 1 ? "1 note links here" : `${list.length} notes link here`),
          ...list.slice(0, 100).map(b => h("a", { class: "ref", role: "link", tabindex: "0", data: { rel: b.rel } }, h("b", {}, b.title), h("span", {}, b.snippet)))]
       : []));
   }
@@ -396,7 +420,10 @@ export class NotesView {
       return;
     }
     e.preventDefault();
-    const { rel, note, tag, url } = a.dataset;
+    this.follow(a.dataset, e);
+  }
+
+  async follow({ rel, note, tag, url }, e) {
     if (rel) {
       this.open(rel, { follow: true });
     } else if (tag) {
@@ -426,150 +453,56 @@ export class NotesView {
   }
 
   tick(line, on) {
-    const lines = this.area.value.split("\n");
+    const lines = this.ed.value.split("\n");
     const next = lines[line]?.replace(/^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+)\[[ xX]\]/, `$1[${on ? "x" : " "}]`);
     if (next != null && next != lines[line]) {
       lines[line] = next;
-      this.area.value = lines.join("\n");
-      Vault.edit(this.rel, this.area.value, this.id);
+      Vault.edit(this.rel, lines.join("\n"), this.id);
+      this.ed.update(lines.join("\n"));
     }
     this.draw();
   }
 
   // ---- Typing ----
 
-  insert(text, from = this.area.selectionStart, to = this.area.selectionEnd) {
-    this.area.setSelectionRange(from, to);
-    // Keeps the box's own undo history, unlike setting its value.
-    document.execCommand("insertText", false, text);
-  }
-
-  wrap(mark, end = mark) {
-    const { selectionStart: s, selectionEnd: e, value } = this.area;
-    const sel = value.slice(s, e);
-    if (sel.startsWith(mark) && sel.endsWith(end) && sel.length >= mark.length + end.length) {
-      this.insert(sel.slice(mark.length, sel.length - end.length));
-      this.area.setSelectionRange(s, e - mark.length - end.length);
-    } else {
-      this.insert(mark + sel + end);
-      this.area.setSelectionRange(s + mark.length, s + mark.length + sel.length);
-    }
-  }
-
-  key(e) {
-    if (this.hints.isConnected) {
-      const all = [...this.hints.children];
-      const i = all.findIndex(x => x.classList.contains("on"));
-      if (e.key == "ArrowDown" || e.key == "ArrowUp") {
-        all[i]?.classList.remove("on");
-        const n = all[(i + (e.key == "ArrowDown" ? 1 : -1) + all.length) % all.length];
-        n.classList.add("on");
-        n.scrollIntoView({ block: "nearest" });
-        e.preventDefault();
-        return;
-      }
-      if (e.key == "Enter" || e.key == "Tab") {
-        all[Math.max(0, i)].dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true }));
-        e.preventDefault();
-        return;
-      }
-      if (e.key == "Escape") {
-        this.hints.remove();
-        e.stopPropagation();
-        return;
-      }
-    }
-    const a = this.area;
-    const { selectionStart: s, selectionEnd: end, value } = a;
-    const start = value.lastIndexOf("\n", s - 1) + 1;
-    const line = value.slice(start, s);
-    if (e.ctrlKey && !e.altKey && !e.shiftKey && "bik".includes(e.key)) {
-      e.key == "k" ? this.wrap("[", "]()") : this.wrap(e.key == "b" ? "**" : "*");
-      e.preventDefault();
-    } else if (e.key == "Enter" && !e.shiftKey && !e.ctrlKey && s == end) {
-      const m = /^(\s*(?:>\s?)*)([-*+]|(\d+)([.)]))(\s+)(\[[ xX]\]\s+)?/.exec(line);
-      if (m) {
-        e.preventDefault();
-        if (line == m[0] && value.slice(s).split("\n")[0].trim() == "") {
-          a.setSelectionRange(start, s); // an empty bullet ends the list
-          document.execCommand("delete");
-        } else {
-          this.insert(`\n${m[1]}${m[3] ? Number(m[3]) + 1 + m[4] : m[2]}${m[5]}${m[6] ? "[ ] " : ""}`);
-        }
-      }
-    } else if (e.key == "Tab" && !e.ctrlKey && !e.altKey) {
-      const to = Math.max(end, start);
-      const block = value.slice(start, to);
-      if (/^\s*([-*+]|\d+[.)])\s/.test(line + value.slice(s).split("\n")[0]) || block.includes("\n")) {
-        const lineEnd = value.indexOf("\n", to) < 0 ? value.length : value.indexOf("\n", to);
-        const old = value.slice(start, lineEnd);
-        const next = old.split("\n").map(l => (e.shiftKey ? l.replace(/^(\t| {1,4})/, "") : `\t${l}`)).join("\n");
-        this.insert(next, start, lineEnd);
-        if (s == end) {
-          const p = Math.max(start, s + next.length - old.length);
-          a.setSelectionRange(p, p);
-        } else {
-          a.setSelectionRange(start, start + next.length);
-        }
-        e.preventDefault();
-      } else if (!e.shiftKey) {
-        this.insert("\t");
-        e.preventDefault();
-      }
-    }
-  }
-
-  async paste(e) {
+  /** Pictures are saved next to the notes. Returns whether it dealt with it. */
+  paste(e) {
     const data = e.clipboardData;
     const file = [...data.files].find(f => f.type.startsWith("image/"));
     if (file && !data.types.includes("text/plain")) {
       e.preventDefault();
-      try {
-        const ext = { "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" }[file.type] ?? "png";
-        const name = await Vault.addPicture(new Uint8Array(await file.arrayBuffer()), ext, this.rel);
-        this.area.focus();
-        this.insert(`![[${name}]]`);
-      } catch (err) {
-        fail(err);
-      }
-      return;
+      const ext = { "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" }[file.type] ?? "png";
+      file.arrayBuffer()
+        .then(b => Vault.addPicture(new Uint8Array(b), ext, this.rel))
+        .then(name => { this.ed.insert(`![[${name}]]`); this.ed.refresh(); })
+        .catch(fail);
+      return true;
     }
     const text = data.getData("text/plain").trim();
-    const { selectionStart: s, selectionEnd: end, value } = this.area;
-    if (s != end && /^https?:\/\/\S+$/.test(text) && !value.slice(s, end).includes("\n")) {
+    const picked = this.ed.selected();
+    if (picked && !picked.includes("\n") && /^https?:\/\/\S+$/.test(text)) {
       e.preventDefault();
-      this.insert(`[${value.slice(s, end)}](${text})`);
+      this.ed.insert(`[${picked}](${text})`);
+      return true;
     }
+    return false;
   }
 
-  /** Note names while typing [[ */
-  suggest() {
-    const { selectionStart: s, value } = this.area;
-    const m = /\[\[([^[\]\n|#]*)$/.exec(value.slice(Math.max(0, s - 120), s));
-    this.hints.remove();
-    if (!m) {
-      return;
+  editMenu(e) {
+    if (e.target.closest("math-field")) {
+      return false;
     }
-    const q = m[1].toLowerCase();
-    const hits = Vault.notes()
-      .filter(f => f.title.toLowerCase().includes(q) && f.rel != this.rel)
-      .sort((a, b) => b.title.toLowerCase().startsWith(q) - a.title.toLowerCase().startsWith(q) || b.mtime - a.mtime)
-      .slice(0, 8);
-    if (!hits.length) {
-      return;
-    }
-    const twice = new Set(hits.map(f => f.title).filter((t, i, all) => all.indexOf(t) != i));
-    this.hints.replaceChildren(...hits.map((f, i) =>
-      h("button", { type: "button", class: i ? null : "on", onpointerdown: e => {
-        e.preventDefault();
-        e.stopPropagation();
-        const at = this.area.selectionStart;
-        const name = twice.has(f.title) ? f.rel.replace(/\.md$/i, "") : f.title;
-        this.area.focus();
-        this.insert(`${name}]]`, at - m[1].length, value.slice(at, at + 2) == "]]" ? at + 2 : at);
-        this.hints.remove();
-      } }, f.title, f.dir && h("small", {}, f.dir))));
-    this.main.querySelector(".body").append(this.hints);
+    e.preventDefault();
+    const has = !!this.ed.selected();
+    menu(null, [
+      has && { label: "Cut", run: () => { this.ed.focus(); document.execCommand("cut"); } },
+      has && { label: "Copy", run: () => { this.ed.focus(); document.execCommand("copy"); } },
+      { label: "Paste", run: async () => this.ed.insert(await navigator.clipboard.readText()) },
+      null,
+      { label: "Equation", run: () => this.ed.equation(false) },
+      { label: "Equation on its own line", run: () => this.ed.equation(true) },
+    ].filter(x => x !== false), { x: e.clientX, y: e.clientY });
+    return true;
   }
 
   shortcut(e) {
@@ -577,7 +510,7 @@ export class NotesView {
       return;
     }
     if (e.key == "e" && this.rel) {
-      this.setEditing(!this.editing);
+      this.setEditing(!this.editing, true);
     } else if (e.key == "n") {
       this.create();
     } else if (e.key == "s") {
@@ -691,15 +624,22 @@ export class NotesView {
   folderMenu(anchor) {
     menu(anchor, [
       { label: "Browse tags", run: () => { this.query.value = "#"; this.list(); } },
-      { label: "Check spelling", checked: this.area.spellcheck, run: () => {
-        this.area.spellcheck = !this.area.spellcheck;
-        Services.prefs.setBoolPref("komodo.notes.spellcheck", this.area.spellcheck);
-      } },
+      this.toggle("Check spelling", "spellcheck"),
+      this.toggle("Plain Markdown while editing", "source"),
       { label: "Close all folders", run: () => { this.opened.clear(); Services.prefs.clearUserPref(pref); this.list(); } },
       null,
       { label: "Show notes folder", run: async () => (await IOUtils.getFile(Vault.root)).launch() },
       { label: "Use another folder or Obsidian vault…", run: () => this.pickFolder() },
     ]);
+  }
+
+  toggle(label, what) {
+    const name = `komodo.notes.${what}`;
+    const on = Services.prefs.getBoolPref(name, false);
+    return { label, checked: on, run: () => {
+      Services.prefs.setBoolPref(name, !on);
+      this.ed?.set(what, !on);
+    } };
   }
 
   async pickFolder() {

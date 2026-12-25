@@ -353,8 +353,9 @@
       trim();
     }
     const live = PAD ? wave.map(r => ({ ...r, x: r.x + PAD, y: r.y + PAD })) : wave;
-    // A big pond redraws every other row each frame. Water this slow hides it.
-    const skip = full && w * h > 45000 && !paused && beat > 2 ? 2 : 1;
+    // Every other row each frame, taking turns. Water this slow hides it, but a
+    // living edge would show it as a comb.
+    const skip = !PAD && !paused && beat > 2 ? 2 : 1;
     for (let y = skip > 1 ? beat & 1 : 0; y < h; y += skip) {
       let i = y * w;
       const v = (y - PAD) * 0.062;
@@ -948,7 +949,7 @@
     }
     const p = palette();
     beat++;
-    if (!full && (beat % 2 || paused || beat < 4)) {
+    if (!full && (beat % 3 == 1 || paused || beat < 4)) {
       paintFar();
     }
     paintWater(p);
@@ -1037,20 +1038,29 @@
     }
   }
 
-  let last = 0, running = false, drip = 1, cost = 0, seen = 0;
+  let last = 0, running = false, drip = 1, cost = 0, seen = 0, touched = performance.now();
+  // Full speed while someone's here, slower when they've stopped moving the
+  // mouse or gone to another window, and asleep after three minutes of that.
+  const rate = now => {
+    const away = now - touched;
+    return away > 180000 ? 0 : away > 20000 || !document.hasFocus() ? min(fps, 12) : fps;
+  };
+  const wake = () => {
+    touched = performance.now();
+    kick();
+  };
+  // A timer between frames, so a 180 Hz screen doesn't wake us 180 times a second.
+  const later = () => setTimeout(() => requestAnimationFrame(frame), 1000 / (rate(performance.now()) || 1) - 7);
   function frame(now) {
-    if (paused || !root.isConnected) {
+    if (paused || !root.isConnected || document.hidden || !rate(now)) {
       running = false;
       return;
     }
-    requestAnimationFrame(frame);
+    later();
     const gap = now - last;
-    if (gap < 1000 / fps - 3) {
-      return;
-    }
     last = now;
     const before = performance.now();
-    tick(min(gap / 1000, 0.06));
+    tick(min(gap / 1000, 0.08));
     // Too much work for this computer? Draw a bit less.
     cost = mix(cost, performance.now() - before, 0.08);
     if (++seen > 45 && cost > 16 && (quality > 0.3 || fps > 20)) {
@@ -1083,7 +1093,7 @@
     draw();
   }
   function kick() {
-    if (!running && !paused) {
+    if (!running && !paused && !document.hidden) {
       running = true;
       last = performance.now();
       requestAnimationFrame(frame);
@@ -1096,7 +1106,18 @@
     applyTheme();
     draw();
     kick();
-    setInterval(applyTheme, 700);
+    // Each theme and edge has its own (empty) animation name in newtab.css, so a
+    // change in Settings announces itself here. Nothing has to keep checking.
+    document.documentElement.addEventListener("animationstart", e => e.animationName.startsWith("kd-") && applyTheme());
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        applyTheme();
+        wake();
+      }
+    });
+    for (const type of ["pointermove", "pointerdown", "keydown", "focus"]) {
+      addEventListener(type, wake, { passive: true });
+    }
     let wait;
     lineUp();
     addEventListener("resize", () => {

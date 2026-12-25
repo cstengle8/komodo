@@ -167,20 +167,32 @@ body:has(.search-wrapper, .top-sites) {
   background: rgb(128 140 145 / .25) !important;
 }
 
-/* Settings > Appearance. scene.js reads --kd-theme and --kd-edge. */
+/* Settings > Appearance. scene.js reads --kd-theme and --kd-edge, and the empty
+ * animations tell it the moment either one changes. */
+@keyframes kd-pond {}
+@keyframes kd-still {}
+@keyframes kd-ink {}
+@keyframes kd-water {}
+@keyframes kd-glass {}
+:root {
+  animation: var(--kd-a, kd-pond) 1ms, var(--kd-b, kd-water) 1ms;
+}
 @media -moz-pref("komodo.edge", "glass") {
   :root {
     --kd-edge: glass;
+    --kd-b: kd-glass;
   }
 }
 @media -moz-pref("komodo.theme", "still") {
   :root {
     --kd-theme: still;
+    --kd-a: kd-still;
   }
 }
 @media -moz-pref("komodo.theme", "ink") {
   :root {
     --kd-theme: ink;
+    --kd-a: kd-ink;
   }
   body {
     background: linear-gradient(rgb(243 243 243 / .16), rgb(243 243 243 / .16)), url("chrome://browser/skin/komodo/glass-ink-light.webp") 0 100% / 100vw calc(100vh + var(--kd-top, 84px)) no-repeat, #ebebeb fixed !important;

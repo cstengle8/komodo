@@ -193,7 +193,7 @@ function clean(node, into) {
   }
 }
 
-function math(el) {
+export function drawMath(el) {
   try {
     window.temml.render(el.dataset.tex, el, { displayMode: el.classList.contains("big"), throwOnError: false, trust: false, maxExpand: 500, errorColor: "currentColor" });
   } catch {
@@ -252,7 +252,7 @@ export function render(text, host, depth = 0) {
   clean(new DOMParser().parseFromString(md.render(body), "text/html").body, out);
 
   for (const el of out.querySelectorAll(".math")) {
-    math(el);
+    drawMath(el);
   }
   for (const li of out.querySelectorAll("li[data-line]")) {
     const first = li.firstElementChild?.localName == "p" ? li.firstElementChild.firstChild : li.firstChild;
