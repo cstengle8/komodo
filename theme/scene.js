@@ -3,10 +3,11 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 /* The living home page: a komodo dragon wandering around a pond. Click anywhere
- * to call it over. The theme picked in Settings > Appearance decides how it
- * looks: "pond" is colored beads, "ink" is greyscale dots, "still" is the pond
- * with nothing moving. It stops completely when the tab is hidden, and holds
- * still for people who turn animations off in Windows. */
+ * to call it over, or drag a corner of the pond to resize it. Settings >
+ * Appearance decides how it looks: "pond" is colored beads, "ink" is greyscale
+ * dots, "still" is the pond with nothing moving. The pond's edge is either
+ * living water or a clean pane of glass. It stops completely when the tab is
+ * hidden, and holds still for people who turn animations off in Windows. */
 
 (() => {
   "use strict";
@@ -20,13 +21,16 @@
   const NAME = "%NAME%";
   const TAU = Math.PI * 2;
   const { sin, cos, abs, hypot, atan2, min, max, floor, exp, random } = Math;
+  // The water needs hundreds of thousands of sines a frame, so look them up.
+  const SINE = Float32Array.from({ length: 4096 }, (_, i) => sin(i / 4096 * TAU));
+  const wavy = x => SINE[(x * 651.8986469044033) & 4095];
   const clamp = (v, a, b) => max(a, min(b, v));
   const mix = (a, b, t) => a + (b - a) * t;
   const still = matchMedia("(prefers-reduced-motion: reduce)");
   const darkQuery = matchMedia("(prefers-color-scheme: dark)");
 
-  // newtab.css turns the setting into this property, since pages can't read it.
-  const readTheme = () => getComputedStyle(document.documentElement).getPropertyValue("--kd-theme").trim() || "pond";
+  // newtab.css turns the settings into these properties, since pages can't read them.
+  const read = (name, usual) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || usual;
   let theme = "pond", mode = "color", paused = still.matches;
 
   // ---- Page furniture ------------------------------------------------------
@@ -42,21 +46,41 @@
   };
   const root = document.createElement("div");
   root.className = "kd-scene";
+  const far = el("canvas", "kd-far", root); // the same water, out of focus
+  far.setAttribute("aria-hidden", "true");
+  const fg = far.getContext("2d");
   const canvas = el("canvas", "kd-canvas", root);
   canvas.setAttribute("aria-hidden", "true");
   const glass = el("div", "kd-glass", root);
+  const grips = ["nw", "ne", "sw", "se"].map(c => {
+    const e = el("div", `kd-grip kd-${c}`, glass);
+    e.title = "Drag to resize the pond. Double-click for full page.";
+    return e;
+  });
   const caption = el("div", "kd-caption", root);
   el("span", "kd-name", caption, NAME);
+  // The toolbar shows the top of the same backdrop picture, so the page needs to
+  // know how tall the toolbar is: 84px, or 111px with the bookmarks bar. Windows
+  // counts up to 16px of invisible window border in there too.
+  function lineUp() {
+    const gap = outerHeight - innerHeight;
+    const top = gap < 104 || gap > 400 ? 84 : gap < 130 ? 111 : gap;
+    document.documentElement.style.setProperty("--kd-top", `${top}px`);
+  }
   function applyTheme() {
-    const now = readTheme();
+    const now = read("--kd-theme", "pond"), rim = read("--kd-edge", "water");
     const hold = still.matches || now === "still";
-    if (now === theme && hold === paused) {
+    if (now === theme && hold === paused && rim === edge) {
       return;
     }
+    edge = rim;
     theme = now;
     mode = now === "ink" ? "grey" : "color";
     paused = hold;
     root.dataset.mode = mode;
+    if (W) {
+      layout();
+    }
     draw();
     kick();
   }
@@ -72,6 +96,20 @@
   let dark = darkQuery.matches;
   let t = 0;
   const ripples = [];
+  // How much of the page the pond covers, across and down. 1 and 1 is all of it.
+  const size = { w: 0.6, h: 0.62 };
+  let full = false, beat = 0, farImg;
+  // "water": the pond has a living edge. "glass": a clean pane.
+  let edge = "water", PAD = 0, mask, skin, sg, skinImg;
+  // Random walks that push the rim around: a steady drift plus noise.
+  const drift = Array.from({ length: 6 }, () => random() * TAU);
+  const wander = dt => {
+    for (let i = 0; i < 6; i++) {
+      const g1 = Math.sqrt(-2 * Math.log(1 - random())) * cos(TAU * random());
+      drift[i] += dt * (i % 2 ? -0.16 : 0.20) + g1 * Math.sqrt(dt) * 0.34;
+    }
+  };
+  const living = () => edge === "water" && mode === "color" && !full;
 
   const hash = (x, y) => {
     const s = sin(x * 127.1 + y * 311.7) * 43758.5453;
@@ -108,38 +146,64 @@
     canvas.style.height = H * CELL + "px";
     low.width = W;
     low.height = H;
-    const pw = Math.round(clamp(W * 0.6, 60, 290));
-    const ph = Math.round(clamp(H * 0.62, 40, pw * 0.62));
+    const old = plate;
+    full = size.w > 0.94 && size.h > 0.94;
+    const pw = full ? W : Math.round(clamp(W * size.w, 60, W - 8));
+    const ph = full ? H : Math.round(clamp(H * size.h, 40, H - 14));
     plate = {
       w: pw, h: ph,
       x: Math.round((W - pw) / 2),
       y: Math.round((H - ph) * 0.42),
-      r: Math.round(26 / CELL),
+      r: full ? 0 : Math.round(26 / CELL),
     };
+    root.classList.toggle("kd-full", full);
+    root.classList.toggle("kd-living", living());
+    PAD = living() ? 26 : 0;
+    // the far water: coarse on purpose, the browser smooths it when scaling up
+    const fh = Math.max(40, Math.round(176 * h / w));
+    if (far.width !== 176 || far.height !== fh) {
+      far.width = 176;
+      far.height = fh;
+      farImg = fg.createImageData(176, fh);
+    }
+    beat = 0;
+    if (old && liz.nodes.length) {
+      liz.refit(old);
+    }
     Object.assign(glass.style, {
       left: plate.x * CELL + "px", top: plate.y * CELL + "px",
       width: pw * CELL + "px", height: ph * CELL + "px",
     });
     caption.style.top = (plate.y + ph) * CELL + 20 + "px";
-    world.width = pw;
-    world.height = ph;
-    water = wg.createImageData(pw, ph);
-    shore = new Float32Array(pw * ph);
-    grain = new Float32Array(pw * ph);
-    light = new Float32Array(pw * ph);
-    for (let y = 0; y < ph; y++) {
-      for (let x = 0; x < pw; x++) {
-        const i = y * pw + x;
+    caption.hidden = (plate.y + ph) * CELL > h - 110;
+    const aw = pw + PAD * 2, ah = ph + PAD * 2;
+    world.width = aw;
+    world.height = ah;
+    water = wg.createImageData(aw, ah);
+    shore = new Float32Array(aw * ah);
+    grain = new Float32Array(aw * ah);
+    light = new Float32Array(aw * ah);
+    mask = new Float32Array(aw * ah);
+    skin = document.createElement("canvas");
+    skin.width = aw;
+    skin.height = ah;
+    sg = skin.getContext("2d", { willReadFrequently: true });
+    skinImg = sg.createImageData(aw, ah);
+    for (let j = 0; j < ah; j++) {
+      for (let q = 0; q < aw; q++) {
+        const i = j * aw + q, x = q - PAD, y = j - PAD;
         const u = x / pw, v = y / ph;
         // sand bank: bottom left, curling up the side
-        const line = 0.60 + 0.42 * u + 0.05 * sin(u * 9) + 0.10 * (noise(x / 14, y / 14) - 0.5);
+        const line = 0.60 + 0.42 * u + 0.05 * sin(u * 9) + 0.10 * (noise(x / 14, y / 60) - 0.5) + max(0, u - 0.9) * 1.2;
         shore[i] = (v - line) * ph;
         grain[i] = noise(x / 2.2, y / 2.2) * 0.5 + hash(x, y) * 0.5;
         light[i] = exp(-((u - 0.44) ** 2 / 0.075 + (v - 0.30) ** 2 / 0.10));
       }
     }
     makeBeads();
-    makeDots();
+    if (mode === "grey") {
+      makeDots();
+    }
     if (!liz.nodes.length) {
       liz.init();
     }
@@ -179,6 +243,44 @@
     dots = new Float32Array(pts);
   }
 
+  // Everything outside the pane: soft pools of light drifting on dark water.
+  function paintFar() {
+    const { width: w, height: h } = far;
+    const d = farImg.data, grey = mode === "grey";
+    const [base, glow, hot] = grey
+      ? dark ? [[11, 12, 12], [44, 46, 46], [92, 95, 94]] : [[226, 227, 227], [244, 245, 245], [255, 255, 255]]
+      : dark ? [[5, 13, 17], [13, 58, 61], [58, 138, 128]] : [[166, 210, 216], [203, 232, 233], [250, 255, 255]];
+    const sx = W / w, sy = H / h, hw = plate.w / 2, hh = plate.h / 2, mx = plate.x + hw, my = plate.y + hh;
+    const [kin, much, reach] = grey ? [base, 0, 1] : dark ? [[10, 48, 52], 0.55, 30] : [[96, 180, 185], 0.90, 50];
+    for (let y = 0, i = 0; y < h; y++) {
+      const v = (y * sy - plate.y) * 0.040, vy = y / h;
+      const s1 = 1.6 * wavy(v * 1.3 - t * 0.30), s2 = v * 1.9 - t * 0.34;
+      // the pond's color thins out toward the toolbar
+      const top = clamp(y * sy / (plate.y + plate.h * 0.6), 0, 1), thin = much * top * top * (3 - 2 * top);
+      for (let x = 0; x < w; x++, i += 4) {
+        const u = (x * sx - plate.x) * 0.040, vx = x / w;
+        const a = wavy(u * 1.7 + t * 0.40 + s1);
+        const b = wavy(s2 + 1.5 * wavy(u * 1.1 + t * 0.34));
+        const c = wavy((u + v) * 1.2 + a * 1.3 + t * 0.25);
+        let k = 1 - abs(a + b + c) / 3;
+        k = k * k * (3 - 2 * k);
+        // light pools in the upper middle and falls off to the corners
+        const pool = exp(-((vx - 0.46) ** 2 / 0.16 + (vy - 0.34) ** 2 / 0.20));
+        const m = clamp(0.10 + 0.62 * pool + k * (0.08 + 0.32 * pool), 0, 1);
+        const q = k * k * k * (0.02 + 0.20 * pool);
+        const n = hash(x, y) * 1.6 - 0.8;
+        // the pond's color bleeds out into the page, a bit unevenly
+        const away = hypot(max(0, abs(x * sx - mx) - hw + 6), max(0, abs(y * sy - my) - hh + 6)) * (1 - 0.45 * k);
+        const near = thin * exp(-((away / reach) ** 1.5)), f = q * (1 - near * 0.6);
+        d[i] = mix(mix(mix(base[0], glow[0], m), kin[0], near), hot[0], f) + n;
+        d[i + 1] = mix(mix(mix(base[1], glow[1], m), kin[1], near), hot[1], f) + n;
+        d[i + 2] = mix(mix(mix(base[2], glow[2], m), kin[2], near), hot[2], f) + n;
+        d[i + 3] = 255;
+      }
+    }
+    fg.putImageData(farImg, 0, 0);
+  }
+
   const palette = () =>
     dark
       ? { deep: [6, 27, 31], mid: [17, 78, 78], hi: [206, 255, 238], sand: [176, 142, 96], wet: [70, 62, 48],
@@ -194,18 +296,76 @@
   }
   const inPlate = (x, y) => x > plate.x && y > plate.y && x < plate.x + plate.w && y < plate.y + plate.h;
   const wet = (x, y) =>
-    inPlate(x, y) && shore[floor(y - plate.y) * plate.w + floor(x - plate.x)] < -1;
+    inPlate(x, y) && shore[(floor(y - plate.y) + PAD) * (plate.w + PAD * 2) + floor(x - plate.x) + PAD] < -1;
+
+  // How far each bead near the rim is from the water's edge (inside is negative).
+  // The rim drifts on slow noise, and reaches out to hold on to the lizard.
+  function shapeEdge(live) {
+    const { w, h } = plate, aw = w + PAD * 2, ah = h + PAD * 2, R = min(w, h) * 0.30;
+    const body = [];
+    for (let i = 1; i < N - 2; i += 3) {
+      const n = liz.nodes[i], x = n.x - plate.x, y = n.y - plate.y;
+      // water clings while it's close, and lets go as the lizard walks off
+      const gone = max(0, -x, x - w, -y, y - h);
+      const cling = widthAt(i / (N - 1)) * liz.len + 6.5 - gone * 0.42;
+      if (cling > 0 && x > -PAD - 12 && y > -PAD - 12 && x < w + PAD + 12 && y < h + PAD + 12) {
+        body.push(x, y, cling);
+      }
+    }
+    for (let j = 0, i = 0; j < ah; j++) {
+      const y = j - PAD, qy = abs(y - h / 2) - h / 2 + R;
+      for (let q = 0; q < aw; q++, i++) {
+        const x = q - PAD, qx = abs(x - w / 2) - w / 2 + R;
+        let d = hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - R;
+        if (d < -19) {
+          mask[i] = d;
+          continue;
+        }
+        // three scales of drift, so it never repeats the same outline
+        d += 3.9 * wavy(x * 0.043 + drift[0] + 1.7 * wavy(y * 0.047 + drift[1]))
+          + 2.7 * wavy(y * 0.071 + drift[2] + 1.9 * wavy(x * 0.033 + drift[3]))
+          + 1.1 * wavy(x * 0.19 + drift[4] * 2 + 2 * wavy(y * 0.16 + drift[5]));
+        for (const r of live) {
+          const e = hypot(x - r.x, y - r.y) - r.rad;
+          if (e * e < r.wide * 5) {
+            d -= wavy(e * 0.7) * exp(-e * e / r.wide) * r.a * 3.4;
+          }
+        }
+        for (let b = 0; b < body.length; b += 3) {
+          const e = hypot(x - body[b], y - body[b + 1]) - body[b + 2];
+          if (e < d + 9) {
+            const u = clamp(0.5 + (d - e) / 18, 0, 1);
+            d = mix(d, e, u) - 9 * u * (1 - u);
+          }
+        }
+        mask[i] = d;
+      }
+    }
+  }
 
   function paintWater(p) {
-    const { w, h } = plate;
+    const w = plate.w + PAD * 2, h = plate.h + PAD * 2;
     const d = water.data;
     const grey = mode === "grey";
-    const live = ripples.map(r => ({ x: r.x, y: r.y, rad: r.age * 13, a: r.s * exp(-r.age * 0.62), wide: 26 + r.age * 26 }));
-    for (let y = 0, i = 0; y < h; y++) {
-      const v = y * 0.062;
-      const s1 = 1.6 * sin(v * 1.3 - t * 0.44), s2 = v * 1.9 - t * 0.5;
+    const wave = ripples.map(r => ({ x: r.x, y: r.y, rad: r.age * 13, a: r.s * exp(-r.age * 0.62), wide: 26 + r.age * 26 }));
+    if (PAD && (beat % 2 === 0 || beat < 3 || paused)) {
+      shapeEdge(wave);
+      trim();
+    }
+    const live = PAD ? wave.map(r => ({ ...r, x: r.x + PAD, y: r.y + PAD })) : wave;
+    // A big pond redraws every other row each frame. Water this slow hides it.
+    const skip = full && w * h > 45000 && !paused && beat > 2 ? 2 : 1;
+    for (let y = skip > 1 ? beat & 1 : 0; y < h; y += skip) {
+      let i = y * w;
+      const v = (y - PAD) * 0.062;
+      const s1 = 1.6 * wavy(v * 1.3 - t * 0.44), s2 = v * 1.9 - t * 0.5;
       for (let x = 0; x < w; x++, i++) {
         const o = i * 4;
+        const rim = PAD ? mask[i] : -99;
+        if (rim > 3) {
+          d[o + 3] = 0;
+          continue;
+        }
         const sh = shore[i];
         let ring = 0;
         if (sh < 3) {
@@ -213,27 +373,27 @@
             const q = hypot(x - r.x, y - r.y) - r.rad;
             const k = q * q;
             if (k < r.wide * 5) {
-              ring += sin(q * 0.95) * exp(-k / r.wide) * r.a;
+              ring += wavy(q * 0.95) * exp(-k / r.wide) * r.a;
             }
           }
         }
         let R, G, B;
         if (sh > 0 && !grey) {
-          const foam = clamp(1 - abs(sh - 1.2 - 1.1 * sin(t * 0.8 + x * 0.09)) / 1.1, 0, 1);
+          const foam = clamp(1 - abs(sh - 1.2 - 1.1 * wavy(t * 0.8 + x * 0.09)) / 1.1, 0, 1);
           const dry = clamp(sh / 7, 0, 1);
-          const n = 0.68 + grain[i] * 0.52 + 0.10 * sin(sh * 0.9 + x * 0.05);
+          const n = 0.68 + grain[i] * 0.52 + 0.10 * wavy(sh * 0.9 + x * 0.05);
           R = mix(p.wet[0], p.sand[0], dry) * n + foam * 150;
           G = mix(p.wet[1], p.sand[1], dry) * n + foam * 160;
           B = mix(p.wet[2], p.sand[2], dry) * n + foam * 150;
         } else {
-          const u = x * 0.062;
-          const a = sin(u * 1.7 + t * 0.6 + s1);
-          const b = sin(s2 + 1.5 * sin(u * 1.1 + t * 0.5));
-          const c = sin((u + v) * 1.2 + a * 1.3 + t * 0.36);
+          const u = (x - PAD) * 0.062;
+          const a = wavy(u * 1.7 + t * 0.6 + s1);
+          const b = wavy(s2 + 1.5 * wavy(u * 1.1 + t * 0.5));
+          const c = wavy((u + v) * 1.2 + a * 1.3 + t * 0.36);
           let k = 1 - abs(a + b + c) / 3;
           k *= k; k *= k; k = k * k * k;
           // a finer web of light on top of the broad one
-          const a2 = sin(u * 3.9 - t * 0.7 + 1.7 * sin(v * 3.1 + t * 0.6)), b2 = sin(v * 4.3 + t * 0.8 + 1.6 * sin(u * 2.7 - t * 0.5));
+          const a2 = wavy(u * 3.9 - t * 0.7 + 1.7 * wavy(v * 3.1 + t * 0.6)), b2 = wavy(v * 4.3 + t * 0.8 + 1.6 * wavy(u * 2.7 - t * 0.5));
           let k2 = 1 - abs(a2 + b2) / 2;
           k2 *= k2; k2 *= k2; k2 *= k2;
           const lit = light[i];
@@ -241,8 +401,8 @@
           const body = clamp(0.22 + 0.62 * lit + ring * 0.35 + clamp((sh + 9) / 9, 0, 1) * 0.35, 0, 1.1);
           if (grey) {
             // interference rings carry the greyscale picture
-            const w1 = sin(hypot(x - w * 0.40, y - h * 0.34) * 0.62 - t * 2.1);
-            const w2 = sin(hypot(x - w * 0.80, y - h * 0.30) * 0.62 - t * 2.1);
+            const w1 = wavy(hypot(x - w * 0.40, y - h * 0.34) * 0.62 - t * 2.1);
+            const w2 = wavy(hypot(x - w * 0.80, y - h * 0.30) * 0.62 - t * 2.1);
             const z = clamp(0.5 + 0.27 * (w1 + w2) + ring * 0.5, 0, 1);
             const ex = min(x, w - 1 - x) / (w * 0.07), ey = min(y, h - 1 - y) / (h * 0.11);
             const fade = clamp(min(ex, 1) * min(ey, 1), 0, 1);
@@ -254,7 +414,14 @@
             B = mix(mix(p.deep[2], p.mid[2], body), p.hi[2], glow);
           }
         }
-        d[o] = R; d[o + 1] = G; d[o + 2] = B; d[o + 3] = 255;
+        let A = 255;
+        if (rim > -6) {
+          // the lip of the water catches the light, then breaks into droplets
+          const lip = exp(-((rim + 1.4) ** 2) / 1.5) * (dark ? 0.50 : 0.62);
+          R = mix(R, p.hi[0], lip); G = mix(G, p.hi[1], lip); B = mix(B, p.hi[2], lip);
+          A = 255 * clamp((0.5 + grain[i] * 0.9 - rim) / 1.8, 0, 1);
+        }
+        d[o] = R; d[o + 1] = G; d[o + 2] = B; d[o + 3] = A;
       }
     }
     wg.putImageData(water, 0, 0);
@@ -386,7 +553,7 @@
   const liz = {
     nodes: [], legs: [], head: 0, speed: 0, goal: null, rest: 0, tongue: 0, gait: 0, len: 80,
     init() {
-      this.len = clamp(plate.w * 0.62, 50, 176);
+      this.len = clamp(plate.w * 0.62, 50, 184);
       const x = plate.x + plate.w * 0.62, y = plate.y + plate.h * 0.40;
       this.head = Math.PI * 0.94;
       this.nodes = Array.from({ length: N }, (_, i) => {
@@ -414,9 +581,27 @@
       const reach = L * (l.n < 12 ? 0.100 : 0.106);
       return { x: p.x - d.y * l.side * reach + d.x * L * ahead, y: p.y + d.x * l.side * reach + d.y * L * ahead };
     },
+    // keep walking when the pond changes size, instead of starting over
+    refit(old) {
+      const len = clamp(plate.w * 0.62, 50, 184), s = len / this.len;
+      const ox = old.x + old.w / 2, oy = old.y + old.h / 2, nx = plate.x + plate.w / 2, ny = plate.y + plate.h / 2;
+      const kx = plate.w / old.w, ky = plate.h / old.h, h = this.nodes[13];
+      // the shoulders keep their place in the pond, the body scales around them
+      const hx = h.x, hy = h.y, tx = nx + (hx - ox) * kx, ty = ny + (hy - oy) * ky;
+      const move = p => { p.x = tx + (p.x - hx) * s; p.y = ty + (p.y - hy) * s; };
+      this.nodes.map(p => p).forEach(p => p !== h && move(p));
+      h.x = tx; h.y = ty;
+      for (const l of this.legs) {
+        move(l);
+        l.fx = tx + (l.fx - hx) * s;
+        l.fy = ty + (l.fy - hy) * s;
+      }
+      this.goal = { x: nx + (this.goal.x - ox) * kx, y: ny + (this.goal.y - oy) * ky };
+      this.len = len;
+    },
     pick() {
       // mostly around the pond, with walks out over the edge and back
-      const out = random() < 0.34;
+      const out = !full && random() < 0.34;
       const m = 12;
       if (out) {
         const side = random() < 0.5;
@@ -588,9 +773,11 @@
       const mid = this.nodes[13];
 
       c.save();
-      c.beginPath();
-      c.roundRect(plate.x, plate.y, plate.w, plate.h, plate.r);
-      c.clip();
+      if (!PAD) {
+        c.beginPath();
+        c.roundRect(plate.x, plate.y, plate.w, plate.h, plate.r);
+        c.clip();
+      }
       if (grey) {
         // clear water around it, so it reads against the rings
         c.fillStyle = "#000";
@@ -745,32 +932,60 @@
 
   // ---- Drawing -------------------------------------------------------------
 
+  // Everything in the pond shares one ragged outline.
+  function trim() {
+    const a = skinImg.data, [r, g2, b] = dark ? [4, 15, 18] : [58, 132, 140];
+    for (let i = 0, o = 0; i < mask.length; i++, o += 4) {
+      a[o] = r; a[o + 1] = g2; a[o + 2] = b;
+      a[o + 3] = 255 * clamp(0.9 - mask[i] * 0.7, 0, 1);
+    }
+    sg.putImageData(skinImg, 0, 0);
+  }
+
   function draw() {
     if (!W) {
       return;
     }
     const p = palette();
+    beat++;
+    if (!full && (beat % 2 || paused || beat < 4)) {
+      paintFar();
+    }
     paintWater(p);
     if (mode === "color") {
+      wg.save();
+      wg.translate(PAD, PAD);
       underPlants(p);
+      wg.restore();
     }
     g.clearRect(0, 0, W, H);
     const clip = () => {
       g.save();
+      if (PAD) {
+        return;
+      }
       g.beginPath();
       g.roundRect(plate.x, plate.y, plate.w, plate.h, plate.r);
       g.clip();
     };
     clip();
-    g.drawImage(world, plate.x, plate.y);
+    g.drawImage(world, plate.x - PAD, plate.y - PAD);
     g.restore();
     liz.draw(g);
     if (mode === "color") {
       // leaves hang over the lizard, so they get their own pass
-      wg.clearRect(0, 0, plate.w, plate.h);
+      wg.clearRect(0, 0, world.width, world.height);
+      wg.save();
+      wg.translate(PAD, PAD);
       overPlants(p);
+      wg.restore();
+      if (PAD) {
+        wg.globalCompositeOperation = "destination-in";
+        wg.drawImage(skin, 0, 0);
+        wg.globalCompositeOperation = "source-over";
+      }
       clip();
-      g.drawImage(world, plate.x, plate.y);
+      g.drawImage(world, plate.x - PAD, plate.y - PAD);
       g.restore();
     }
 
@@ -786,10 +1001,17 @@
       out.fillRect(0, 0, canvas.width, canvas.height);
       // the grout between the beads
       out.globalCompositeOperation = "destination-over";
-      out.fillStyle = dark ? "#040d0f" : "#2b7078";
-      out.beginPath();
-      out.roundRect(plate.x * s, plate.y * s, plate.w * s, plate.h * s, 26 * k);
-      out.fill();
+      if (PAD) {
+        out.imageSmoothingEnabled = true;
+        out.globalAlpha = 0.92;
+        out.drawImage(skin, (plate.x - PAD) * s, (plate.y - PAD) * s, world.width * s, world.height * s);
+        out.globalAlpha = 1;
+      } else {
+        out.fillStyle = dark ? "#040d0f" : "#2b7078";
+        out.beginPath();
+        out.roundRect(plate.x * s, plate.y * s, plate.w * s, plate.h * s, full ? 0 : 26 * k);
+        out.fill();
+      }
     } else {
       const d = g.getImageData(0, 0, W, H).data;
       out.fillStyle = dark ? "#eef0ea" : "#1c2226";
@@ -810,7 +1032,7 @@
       out.fillStyle = dark ? "rgb(7 8 8 / .90)" : "rgb(248 248 246 / .88)";
       const s = beads.s;
       out.beginPath();
-      out.roundRect(plate.x * s, plate.y * s, plate.w * s, plate.h * s, 26 * k);
+      out.roundRect(plate.x * s, plate.y * s, plate.w * s, plate.h * s, full ? 0 : 26 * k);
       out.fill();
     }
   }
@@ -835,6 +1057,7 @@
       if (quality > 0.3) {
         quality *= 0.55;
         layout();
+        draw(); // resizing the canvas wipes it
       } else {
         fps = 20;
       }
@@ -856,6 +1079,7 @@
       }
     }
     liz.step(dt);
+    wander(dt);
     draw();
   }
   function kick() {
@@ -874,26 +1098,102 @@
     kick();
     setInterval(applyTheme, 700);
     let wait;
+    lineUp();
     addEventListener("resize", () => {
+      lineUp();
       clearTimeout(wait);
       wait = setTimeout(() => {
-        const old = plate;
+        ripples.length = 0;
+        beat = 0;
         layout();
-        if (old && plate && (old.w !== plate.w || old.h !== plate.h)) {
-          ripples.length = 0;
-          liz.nodes = [];
-          liz.init();
-        }
         draw();
       }, 120);
     });
+    // Drag any corner. It grows from the middle, and snaps to the whole page.
+    let due = 0;
+    const resize = (w, h) => {
+      size.w = clamp(w, 0.24, 1);
+      size.h = clamp(h, 0.26, 1);
+      if (size.w > 0.94 && size.h > 0.94) {
+        size.w = size.h = 1;
+      }
+      ripples.length = 0;
+      beat = 0;
+      if (!due) {
+        due = requestAnimationFrame(() => {
+          due = 0;
+          layout();
+          draw();
+        });
+      }
+    };
+    // Remembered as a browser setting, so every new tab and the home page agree.
+    const keep = () => {
+      globalThis.RPMSendAsyncMessage?.("ActivityStream:ContentToMain", {
+        type: "SET_PREF",
+        data: { name: "komodoSize", value: `${size.w.toFixed(3)},${size.h.toFixed(3)}` },
+        meta: { from: "ActivityStream:Content", to: "ActivityStream:Main" },
+      });
+    };
+    const show = () => root.classList.add("kd-ready");
+    const recall = text => {
+      const [w, h] = String(text).split(",").map(Number);
+      if (w > 0.1 && h > 0.1 && !root.classList.contains("kd-sizing") && (abs(w - size.w) > 0.002 || abs(h - size.h) > 0.002)) {
+        resize(w, h);
+      }
+      show();
+    };
+    const saved = window.__STARTUP_STATE__?.Prefs?.values?.komodoSize;
+    if (saved) {
+      recall(saved);
+    }
+    globalThis.RPMAddMessageListener?.("ActivityStream:MainToContent", ({ data }) => {
+      if (data.type === "NEW_TAB_INITIAL_STATE" && data.data?.Prefs?.values?.komodoSize) {
+        recall(data.data.Prefs.values.komodoSize);
+      } else if (data.type === "PREF_CHANGED" && data.data.name === "komodoSize") {
+        recall(data.data.value);
+      }
+    });
+    setTimeout(show, 400); // never wait long for the saved size
+    for (const grip of grips) {
+      grip.addEventListener("pointerdown", e => {
+        if (e.button) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        grip.setPointerCapture(e.pointerId);
+        root.classList.add("kd-sizing");
+        const cx = innerWidth / 2, down = grip.className.includes("kd-s");
+        const go = m => {
+          // the pane sits a little above the middle: 42% of the spare room on top
+          const h = down ? (m.clientY / innerHeight - 0.42) / 0.58 : 1 - m.clientY / innerHeight / 0.42;
+          resize(abs(m.clientX - cx) * 2 / innerWidth + 0.004, h);
+        };
+        const end = () => {
+          root.classList.remove("kd-sizing");
+          grip.removeEventListener("pointermove", go);
+          grip.removeEventListener("pointerup", end);
+          grip.removeEventListener("pointercancel", end);
+          keep();
+        };
+        grip.addEventListener("pointermove", go);
+        grip.addEventListener("pointerup", end);
+        grip.addEventListener("pointercancel", end);
+      });
+      grip.addEventListener("dblclick", () => {
+        const big = !full;
+        resize(big ? 1 : 0.6, big ? 1 : 0.62);
+        keep();
+      });
+    }
     darkQuery.addEventListener("change", e => {
       dark = e.matches;
       draw();
     });
     still.addEventListener("change", applyTheme);
     document.addEventListener("pointerdown", e => {
-      if (e.button || e.target.closest("button, a, input, moz-button, dialog, [role=dialog], .top-sites, .search-wrapper")) {
+      if (e.button || e.target.closest(".kd-grip, button, a, input, moz-button, dialog, [role=dialog], .top-sites, .search-wrapper")) {
         return;
       }
       const x = e.clientX / CELL, y = e.clientY / CELL;
@@ -908,6 +1208,7 @@
     for (let i = 0; i < n; i++) {
       t += dt;
       ripples.forEach(r => (r.age += dt));
+      wander(dt);
       liz.step(dt);
     }
     const a = performance.now();

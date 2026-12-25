@@ -1,0 +1,25 @@
+<!doctype html>
+<!-- This Source Code Form is subject to the terms of the Mozilla Public
+   - License, v. 2.0. If a copy of the MPL was not distributed with this
+   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <meta http-equiv="Content-Security-Policy" content="default-src chrome:; img-src chrome: file:; style-src chrome: 'unsafe-inline'; object-src 'none'" />
+    <title>Komodo</title>
+    <link rel="icon" href="chrome://browser/skin/komodo/icon-smoke.png" />
+    <link rel="stylesheet" href="chrome://browser/skin/komodo/browser.css" />
+    <link rel="stylesheet" href="chrome://browser/content/komodo/komodo.css" />
+    <script defer src="chrome://browser/content/komodo/vendor/markdown-it.js"></script>
+    <script defer src="chrome://browser/content/komodo/vendor/temml.js"></script>
+    <script type="module" src="chrome://browser/content/komodo/app.mjs"></script>
+  </head>
+  <body>
+    <header id="bar">
+      <nav id="views" role="tablist" aria-label="Komodo"></nav>
+    </header>
+    <main id="stage"></main>
+    <div id="toasts" role="status"></div>
+  </body>
+</html>

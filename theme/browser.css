@@ -2,15 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-/* Modern layout, real glass. The frame carries a soft ribbon backdrop, and
+/* Modern layout, real glass. The frame carries soft water, out of focus, and
  * everything on it is a pane of glass: blurred behind, bright along the edges.
  * Change the colors right here. */
 
 :root {
   --kd-backdrop: url("chrome://browser/skin/komodo/glass-light.webp");
-  --kd-frame: #e6ebee;
-  --kd-frame-inactive: #eef1f3;
-  --kd-tint: rgb(240 244 246 / .30);
+  --kd-frame: #bcdde1;
+  --kd-frame-inactive: #cfe5e8;
+  --kd-tint: rgb(240 246 247 / .16);
   --kd-text: #15212a;
   --kd-line: rgb(20 45 60 / .14);
   --kd-hover: rgb(255 255 255 / .50);
@@ -20,6 +20,7 @@
   --kd-glass: linear-gradient(rgb(255 255 255 / .92), rgb(255 255 255 / .58) 50%, rgb(255 255 255 / .76));
   --kd-glass-edge: inset 0 1px 0 #fff, inset 1px 0 0 rgb(255 255 255 / .8), inset -1px 0 0 rgb(255 255 255 / .5), inset 0 -8px 10px -9px rgb(40 150 150 / .35), 0 0 0 .5px rgb(20 45 60 / .20), 0 2px 7px rgb(20 45 60 / .16);
   --kd-field: rgb(255 255 255 / .62);
+  --kd-field-edge: inset 0 0 0 1px rgb(20 45 60 / .13), inset 0 1.5px 0 rgb(255 255 255 / .8);
   --kd-field-solid: #ffffff;
   --kd-panel: #f1f5f6;
   --kd-panel-tint: rgb(246 249 250 / .62);
@@ -29,9 +30,9 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --kd-backdrop: url("chrome://browser/skin/komodo/glass-dark.webp");
-    --kd-frame: #0d1417;
-    --kd-frame-inactive: #12191c;
-    --kd-tint: rgb(8 14 17 / .28);
+    --kd-frame: #0a1d21;
+    --kd-frame-inactive: #0d1f23;
+    --kd-tint: rgb(6 14 17 / .16);
     --kd-text: #eef4f5;
     --kd-line: rgb(190 235 240 / .16);
     --kd-hover: rgb(210 240 245 / .13);
@@ -40,7 +41,8 @@
     --kd-pane-edge: inset 0 1px 0 rgb(215 245 250 / .20), inset 1px 0 0 rgb(215 245 250 / .07), inset 0 0 0 .5px rgb(215 245 250 / .10);
     --kd-glass: linear-gradient(rgb(205 238 245 / .30), rgb(170 215 225 / .13) 50%, rgb(180 225 235 / .20));
     --kd-glass-edge: inset 0 1px 0 rgb(235 252 255 / .62), inset 1px 0 0 rgb(235 252 255 / .24), inset -1px 0 0 rgb(235 252 255 / .14), inset 0 -1px 0 rgb(235 252 255 / .16), inset 0 -9px 11px -9px rgb(110 235 215 / .40), 0 2px 9px rgb(0 0 0 / .5);
-    --kd-field: rgb(4 10 13 / .46);
+    --kd-field: rgb(165 205 215 / .11);
+    --kd-field-edge: inset 0 0 0 1px rgb(215 245 250 / .17), inset 0 1.5px 0 rgb(215 245 250 / .10);
     --kd-field-solid: #0f191d;
     --kd-panel: #142024;
     --kd-panel-tint: rgb(12 20 23 / .66);
@@ -54,7 +56,7 @@
     --kd-backdrop: url("chrome://browser/skin/komodo/glass-ink-light.webp");
     --kd-frame: #ebebeb;
     --kd-frame-inactive: #f1f1f1;
-    --kd-tint: rgb(243 243 243 / .30);
+    --kd-tint: rgb(243 243 243 / .16);
     --kd-text: #1c1c1c;
     --kd-line: rgb(30 30 30 / .16);
     --kd-glass-edge: inset 0 1px 0 #fff, inset 1px 0 0 rgb(255 255 255 / .8), inset -1px 0 0 rgb(255 255 255 / .5), 0 0 0 .5px rgb(30 30 30 / .22), 0 2px 7px rgb(30 30 30 / .17);
@@ -68,7 +70,7 @@
     --kd-backdrop: url("chrome://browser/skin/komodo/glass-ink-dark.webp");
     --kd-frame: #111;
     --kd-frame-inactive: #161616;
-    --kd-tint: rgb(11 11 11 / .28);
+    --kd-tint: rgb(10 10 10 / .16);
     --kd-text: #f1f1f0;
     --kd-line: rgb(235 235 235 / .16);
     --kd-hover: rgb(240 240 240 / .13);
@@ -77,11 +79,27 @@
     --kd-pane-edge: inset 0 1px 0 rgb(245 245 245 / .20), inset 1px 0 0 rgb(245 245 245 / .07), inset 0 0 0 .5px rgb(245 245 245 / .10);
     --kd-glass: linear-gradient(rgb(238 238 238 / .29), rgb(215 215 215 / .13) 50%, rgb(225 225 225 / .20));
     --kd-glass-edge: inset 0 1px 0 rgb(252 252 252 / .62), inset 1px 0 0 rgb(252 252 252 / .24), inset -1px 0 0 rgb(252 252 252 / .14), inset 0 -1px 0 rgb(252 252 252 / .16), 0 2px 9px rgb(0 0 0 / .5);
-    --kd-field: rgb(6 6 6 / .46);
+    --kd-field: rgb(210 210 210 / .11);
+    --kd-field-edge: inset 0 0 0 1px rgb(245 245 245 / .17), inset 0 1.5px 0 rgb(245 245 245 / .10);
     --kd-field-solid: #151515;
     --kd-panel: #1a1a1a;
     --kd-panel-tint: rgb(15 15 15 / .66);
     --kd-accent: #e4e4e2;
+  }
+}
+
+/* The logo (Settings > Appearance) */
+:root {
+  --kd-logo: url("chrome://browser/skin/komodo/icon.png");
+}
+@media -moz-pref("komodo.logo", "teal") {
+  :root {
+    --kd-logo: url("chrome://browser/skin/komodo/icon-teal.png");
+  }
+}
+@media -moz-pref("komodo.logo", "amber") {
+  :root {
+    --kd-logo: url("chrome://browser/skin/komodo/icon-amber.png");
   }
 }
 
@@ -148,12 +166,35 @@
     }
     .urlbar:not([focused]) > .urlbar-background {
       border-color: transparent !important;
-      box-shadow: var(--kd-pane-edge) !important;
+      box-shadow: var(--kd-field-edge) !important;
+    }
+    /* the search engine picker at the start of the address bar */
+    .searchmode-switcher {
+      --button-background-color: transparent !important;
+      --button-background-color-hover: var(--kd-hover) !important;
+      --button-background-color-active: var(--kd-press) !important;
     }
     .urlbar[focused] > .urlbar-background {
       border-color: transparent !important;
       outline: 2px solid var(--kd-accent) !important;
       outline-offset: -1px !important;
+    }
+
+    /* The sidebar is the same water, carried down from the toolbar */
+    #sidebar-box {
+      --sidebar-background-color: transparent !important;
+      --sidebar-text-color: var(--kd-text) !important;
+      color: var(--kd-text) !important;
+      background: linear-gradient(var(--kd-panel-tint), var(--kd-panel-tint)), var(--kd-backdrop) 0 0 / 100vw 100vh no-repeat, var(--kd-panel) !important;
+      background-attachment: fixed !important;
+      > #sidebar-header {
+        background: none !important;
+        border-bottom: 0 !important;
+        font-size: 1.1em !important;
+      }
+    }
+    #sidebar-splitter {
+      border-color: var(--kd-line) !important;
     }
 
     panel, menupopup {
@@ -168,6 +209,15 @@
       box-shadow: var(--kd-pane-edge), var(--panel-box-shadow, none) !important;
     }
   }
+}
+
+/* ---- Notes, tables, reminders -------------------------------------------- */
+
+#komodo-button {
+  list-style-image: url("chrome://browser/skin/reader-mode.svg");
+}
+#sidebar-box[sidebarcommand="viewKomodoSidebar"] {
+  min-width: 330px !important;
 }
 
 /* ---- Layout ------------------------------------------------------------- */
@@ -208,7 +258,23 @@
   border-radius: 15px !important;
 }
 #urlbar-container {
-  max-width: 780px;
+  max-width: max(780px, 42vw);
+}
+/* Firefox stops these gaps at 112px, which bunches everything up on the left
+ * of a wide window. Let them fill the bar so the address bar sits centered. */
+#nav-bar toolbarspring:not(#vertical-spacer) {
+  max-width: none !important;
+}
+
+/* The bookmarks bar shows up once there are bookmarks to put in it */
+#import-button {
+  display: none !important;
+}
+:root:not([customizing]) #PersonalToolbar:not(:has(#PlacesToolbarItems > *)) {
+  min-height: 0 !important;
+  max-height: 0 !important;
+  padding-block: 0 !important;
+  overflow: clip;
 }
 #back-button {
   padding-inline-end: 0 !important;
@@ -264,7 +330,7 @@
       justify-content: center;
     }
     #PanelUI-menu-button > .toolbarbutton-badge-stack > .toolbarbutton-icon {
-      content: url("chrome://browser/skin/komodo/icon.svg") !important;
+      content: var(--kd-logo) !important;
       width: 27px !important;
       height: 27px !important;
       padding: 0 !important;

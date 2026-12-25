@@ -1,0 +1,623 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+/**
+ * Tables: one ordinary SQLite file (Documents/Komodo/tables.sqlite). Reminders
+ * live in it too, so they can be queried like anything else.
+ */
+
+import { Sqlite } from "resource://gre/modules/Sqlite.sys.mjs";
+import {
+  komodoFolder,
+  stamp,
+} from "chrome://browser/content/komodo/KomodoVault.sys.mjs";
+
+const HIDDEN = /^(sqlite_|_komodo)/i;
+export const TYPES = ["TEXT", "NUMBER", "DATE", "CHECKBOX"];
+
+export const quote = name => `"${String(name).replaceAll('"', '""')}"`;
+
+/** Splits a script into statements, minding quotes, comments and triggers. */
+export function splitSQL(sql) {
+  const out = [];
+  let from = 0;
+  let i = 0;
+  let words = [];
+  let depth = 0; // inside CREATE TRIGGER ... BEGIN ... END
+  const push = to => {
+    const text = sql.slice(from, to).trim();
+    if (words.length) {
+      out.push({ sql: text, words });
+    }
+    from = to + 1;
+    words = [];
+    depth = 0;
+  };
+  while (i < sql.length) {
+    const c = sql[i];
+    if (c == "-" && sql[i + 1] == "-") {
+      const end = sql.indexOf("\n", i);
+      i = end < 0 ? sql.length : end;
+    } else if (c == "/" && sql[i + 1] == "*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end < 0 ? sql.length : end + 2;
+    } else if (c == "'" || c == '"' || c == "`" || c == "[") {
+      const close = c == "[" ? "]" : c;
+      i++;
+      while (i < sql.length && (sql[i] != close || (c != "[" && sql[i + 1] == close))) {
+        i += sql[i] == close ? 2 : 1;
+      }
+      i++;
+      words.push("x");
+    } else if (/[A-Za-z_]/.test(c)) {
+      const word = /^\w+/.exec(sql.slice(i, i + 200))[0].toUpperCase();
+      i += word.length;
+      words.push(word);
+      if (words[0] == "CREATE" && words.slice(1, 5).includes("TRIGGER")) {
+        if (word == "BEGIN" || word == "CASE") {
+          depth++;
+        } else if (word == "END") {
+          depth--;
+        }
+      }
+    } else if (c == ";" && depth <= 0) {
+      push(i);
+      i++;
+    } else {
+      if (!/\s|;/.test(c)) {
+        words.push(c);
+      }
+      i++;
+    }
+  }
+  push(sql.length);
+  return out;
+}
+
+export function parseCSV(text) {
+  text = text.replace(/^\ufeff/, "");
+  const first = text.slice(0, (text.indexOf("\n") + 1 || text.length + 1) - 1);
+  const count = ch => first.split(ch).length;
+  const sep = ["\t", ";", ","].reduce((a, b) => (count(b) >= count(a) ? b : a));
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let i = 0;
+  let quoted = false;
+  let wasQuoted = false;
+  const endCell = () => {
+    row.push(cell);
+    cell = "";
+    wasQuoted = false;
+  };
+  const endRow = () => {
+    endCell();
+    if (row.length > 1 || row[0] !== "") {
+      rows.push(row);
+    }
+    row = [];
+  };
+  for (; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c == '"' && text[i + 1] == '"') {
+        cell += '"';
+        i++;
+      } else if (c == '"') {
+        quoted = false;
+      } else {
+        cell += c;
+      }
+    } else if (c == '"' && !cell && !wasQuoted) {
+      quoted = wasQuoted = true;
+    } else if (c == sep) {
+      endCell();
+    } else if (c == "\n" || c == "\r") {
+      if (c == "\r" && text[i + 1] == "\n") {
+        i++;
+      }
+      endRow();
+    } else {
+      cell += c;
+    }
+  }
+  if (cell || row.length) {
+    endRow();
+  }
+  return rows;
+}
+
+const NUMERIC = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
+
+/** Guesses a column's type. Codes like 00123 stay text so they keep their zeros. */
+export function guessType(values) {
+  const v = values.filter(x => x !== "" && x != null);
+  if (!v.length) {
+    return "TEXT";
+  }
+  if (v.every(x => /^\d{4}-\d\d-\d\d$/.test(x))) {
+    return "DATE";
+  }
+  if (v.every(x => NUMERIC.test(x) && !/^[+-]?0\d/.test(x) && x.replace(/\D/g, "").length < 16)) {
+    return "NUMBER";
+  }
+  return "TEXT";
+}
+
+export function toCSV(columns, rows) {
+  const cell = v => {
+    const s = v == null ? "" : String(v);
+    return /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+  };
+  return "\ufeff" + [columns, ...rows].map(r => r.map(cell).join(",")).join("\r\n") + "\r\n";
+}
+
+class Tables {
+  #conn = null;
+  #listeners = new Set();
+  #snapshot = null; // file to go back to, valid until the next change
+  #backedUp = null;
+  #stopped = false;
+
+  constructor() {
+    Sqlite.shutdown.addBlocker("Komodo: closing tables", async () => {
+      await (await this.#conn)?.close();
+    });
+  }
+
+  get path() {
+    return PathUtils.join(komodoFolder(), "tables.sqlite");
+  }
+
+  listen(fn) {
+    this.#listeners.add(fn);
+    return () => this.#listeners.delete(fn);
+  }
+
+  tell(what) {
+    for (const fn of [...this.#listeners]) {
+      try {
+        fn(what);
+      } catch {
+        this.#listeners.delete(fn);
+      }
+    }
+  }
+
+  async exists() {
+    return this.#conn != null || IOUtils.exists(this.path);
+  }
+
+  conn() {
+    this.#conn ??= this.#open().catch(e => {
+      this.#conn = null;
+      throw e;
+    });
+    return this.#conn;
+  }
+
+  async #open() {
+    await IOUtils.makeDirectory(komodoFolder(), { createAncestors: true });
+    // Shared, so DB Browser or a script can have the file open as well.
+    const c = await Sqlite.openConnection({ path: this.path, openNotExclusive: true });
+    // One plain file with no side files: safe in OneDrive and easy to copy.
+    await c.execute("PRAGMA journal_mode = DELETE");
+    await c.execute("PRAGMA busy_timeout = 4000");
+    await c.execute("PRAGMA foreign_keys = ON");
+    await c.execute(
+      `CREATE TABLE IF NOT EXISTS reminders (id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+       due TEXT, repeat TEXT, link TEXT, done_at TEXT, notified TEXT, created TEXT)`
+    );
+    const have = (await c.execute("PRAGMA table_info(reminders)")).map(r => r.getResultByName("name"));
+    for (const col of ["title", "due", "repeat", "link", "done_at", "notified", "created"]) {
+      if (!have.includes(col)) {
+        await c.execute(`ALTER TABLE reminders ADD COLUMN ${col} TEXT`);
+      }
+    }
+    await c.execute("CREATE TABLE IF NOT EXISTS _komodo_queries (name TEXT PRIMARY KEY, sql TEXT NOT NULL)");
+    return c;
+  }
+
+  async rows(sql, params) {
+    const c = await this.conn();
+    const res = await c.execute(sql, params);
+    return res.map(r => Array.from({ length: r.numEntries }, (_, i) => r.getResultByIndex(i)));
+  }
+
+  /** One backup a day, the last ten kept. */
+  async #daily() {
+    const { day } = stamp();
+    if (this.#backedUp == day) {
+      return;
+    }
+    this.#backedUp = day;
+    try {
+      const dir = PathUtils.join(komodoFolder(), "Backups");
+      await IOUtils.makeDirectory(dir, { createAncestors: true });
+      const file = PathUtils.join(dir, `tables ${day}.sqlite`);
+      if (!(await IOUtils.exists(file))) {
+        await (await this.conn()).backup(file);
+        const old = (await IOUtils.getChildren(dir)).filter(p => /tables \d{4}-\d\d-\d\d\.sqlite$/.test(p)).sort();
+        for (const p of old.slice(0, -10)) {
+          await IOUtils.remove(p);
+        }
+      }
+    } catch (e) {
+      console.error("Komodo: backup failed", e);
+    }
+  }
+
+  /** Every change goes through here. `big` ones can be taken back as a whole. */
+  async change(fn, { big = false, what = "tables", transaction = true } = {}) {
+    await this.#daily();
+    const c = await this.conn();
+    let snapshot = null;
+    if (big) {
+      snapshot = PathUtils.join(komodoFolder(), "Backups", "before last change.sqlite");
+      await IOUtils.makeDirectory(PathUtils.parent(snapshot), { createAncestors: true });
+      await IOUtils.remove(snapshot, { ignoreAbsent: true });
+      await c.backup(snapshot);
+    }
+    this.#snapshot = null;
+    const result = transaction ? await c.executeTransaction(() => fn(c)) : await fn(c);
+    this.#snapshot = snapshot;
+    this.tell(what);
+    return result;
+  }
+
+  get canUndo() {
+    return !!this.#snapshot;
+  }
+
+  /** Puts the whole file back the way it was before the last big change. */
+  async undo() {
+    const from = this.#snapshot;
+    if (!from) {
+      return false;
+    }
+    this.#snapshot = null;
+    const old = await this.conn();
+    await old.close();
+    this.#conn = null;
+    try {
+      await IOUtils.copy(from, this.path);
+    } finally {
+      await this.conn();
+    }
+    this.tell("all");
+    return true;
+  }
+
+  // ---- What's in it ----
+
+  async list() {
+    const rows = await this.rows(
+      "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') ORDER BY name COLLATE NOCASE"
+    );
+    const out = [];
+    for (const [name, type] of rows) {
+      if (HIDDEN.test(name) || name == "reminders") {
+        continue;
+      }
+      let count = null;
+      if (type == "table") {
+        [[count]] = await this.rows(`SELECT count(*) FROM ${quote(name)}`);
+      }
+      out.push({ name, view: type == "view", count });
+    }
+    return out;
+  }
+
+  async describe(name) {
+    const cols = (await this.rows(`PRAGMA table_xinfo(${quote(name)})`))
+      .filter(c => c[6] != 1)
+      .map(([, n, type, notnull, , pk, hidden]) => ({ name: n, type: (type || "").toUpperCase(), notnull: !!notnull, pk, computed: hidden > 1 }));
+    // Rows are edited by their hidden row number; views and a few special tables have none.
+    let editable = true;
+    try {
+      await this.rows(`SELECT _rowid_ FROM ${quote(name)} LIMIT 0`);
+      const [[type]] = await this.rows("SELECT type FROM sqlite_master WHERE name = :name", { name });
+      editable = type == "table" && !cols.some(c => c.name.toLowerCase() == "_rowid_");
+    } catch {
+      editable = false;
+    }
+    return { name, cols, editable };
+  }
+
+  async page(info, { offset = 0, limit = 200, sort = null, desc = false, filter = "" } = {}) {
+    const cols = info.cols.map(c => quote(c.name));
+    const params = { limit, offset };
+    let where = "";
+    if (filter.trim()) {
+      params.f = `%${filter.trim().replace(/[\\%_]/g, "\\$&")}%`;
+      where = ` WHERE ${cols.map(c => `CAST(${c} AS TEXT) LIKE :f ESCAPE '\\'`).join(" OR ")}`;
+    }
+    const order = [];
+    if (sort) {
+      order.push(`${quote(sort)} IS NULL`, `${quote(sort)} COLLATE NOCASE ${desc ? "DESC" : "ASC"}`);
+    }
+    if (info.editable) {
+      order.push("_rowid_");
+    }
+    const id = info.editable ? "_rowid_" : "NULL";
+    const from = `FROM ${quote(info.name)}${where}`;
+    const rows = await this.rows(
+      `SELECT ${[id, ...cols].join(", ")} ${from}${order.length ? ` ORDER BY ${order.join(", ")}` : ""} LIMIT :limit OFFSET :offset`,
+      params
+    );
+    let total = null;
+    if (!offset) {
+      delete params.limit;
+      delete params.offset;
+      [[total]] = await this.rows(`SELECT count(*) ${from}`, Object.keys(params).length ? params : null);
+    }
+    return { rows: rows.map(([rid, ...cells]) => ({ id: rid, cells })), total };
+  }
+
+  // ---- Changes ----
+
+  coerce(value, type) {
+    if (value === "" || value == null) {
+      return null;
+    }
+    if (type == "CHECKBOX" || type == "BOOLEAN") {
+      return /^(1|true|yes|y|x|on|✓)$/i.test(String(value)) ? 1 : 0;
+    }
+    if (/INT|REAL|FLOA|DOUB|NUM|DEC/.test(type) && typeof value == "string") {
+      const v = value.trim().replace(/^\$/, "").replace(/(\d),(?=\d{3}(\D|$))/g, "$1");
+      return NUMERIC.test(v) && Number.isFinite(Number(v)) ? Number(v) : value;
+    }
+    return value;
+  }
+
+  setCell(info, id, col, value) {
+    const c = info.cols.find(x => x.name == col);
+    return this.change(conn =>
+      conn.execute(`UPDATE ${quote(info.name)} SET ${quote(col)} = :v WHERE _rowid_ = :id`, { v: this.coerce(value, c.type), id })
+    );
+  }
+
+  /**
+   * cells: [{id, row, col, value}], all or nothing. Without an id a row is added
+   * for each `row`; returns a Map from `row` to its new id.
+   */
+  setCells(info, cells) {
+    return this.change(async conn => {
+      const added = new Map();
+      for (const { id, row, col, value } of cells) {
+        const c = info.cols.find(x => x.name == col);
+        let rid = id ?? added.get(row);
+        if (rid == null) {
+          rid = await this.#insert(conn, info);
+          added.set(row, rid);
+        }
+        await conn.executeCached(`UPDATE ${quote(info.name)} SET ${quote(col)} = :v WHERE _rowid_ = :id`, { v: this.coerce(value, c.type), id: rid });
+      }
+      return added;
+    });
+  }
+
+  async #insert(conn, info) {
+    // Required columns without a default would refuse an empty row, so fill them.
+    const need = info.cols.filter(c => c.notnull && !c.pk);
+    await conn.execute(
+      need.length
+        ? `INSERT INTO ${quote(info.name)} (${need.map(c => quote(c.name)).join(", ")}) VALUES (${need.map(c => (/TEXT|DATE/.test(c.type) ? "''" : "0")).join(", ")})`
+        : `INSERT INTO ${quote(info.name)} DEFAULT VALUES`
+    );
+    const r = await conn.execute("SELECT last_insert_rowid()");
+    return r[0].getResultByIndex(0);
+  }
+
+  addRow(info) {
+    return this.change(conn => this.#insert(conn, info));
+  }
+
+  deleteRows(info, ids) {
+    return this.change(
+      async conn => {
+        for (const id of ids) {
+          await conn.execute(`DELETE FROM ${quote(info.name)} WHERE _rowid_ = :id`, { id });
+        }
+      },
+      { big: true }
+    );
+  }
+
+  #name(name, taken = []) {
+    const n = name.trim().replace(/\s+/g, " ");
+    if (!n) {
+      throw new Error("It needs a name.");
+    }
+    if (HIDDEN.test(n) || n.toLowerCase() == "reminders") {
+      throw new Error(`“${n}” is a name the browser uses itself. Pick another.`);
+    }
+    if (taken.some(t => t.toLowerCase() == n.toLowerCase())) {
+      throw new Error(`There's already one called “${n}”.`);
+    }
+    return n;
+  }
+
+  async #taken() {
+    return (await this.rows("SELECT name FROM sqlite_master")).map(r => r[0]);
+  }
+
+  async create(name, cols) {
+    const n = this.#name(name, await this.#taken());
+    const seen = [];
+    const defs = cols.map(c => {
+      const cn = this.#name(c.name, seen);
+      seen.push(cn);
+      return `${quote(cn)} ${TYPES.includes(c.type) ? c.type : "TEXT"}`;
+    });
+    await this.change(conn => conn.execute(`CREATE TABLE ${quote(n)} (${defs.join(", ")})`));
+    return n;
+  }
+
+  async rename(name, to) {
+    const n = this.#name(to, (await this.#taken()).filter(t => t.toLowerCase() != name.toLowerCase()));
+    if (n != name) {
+      await this.change(conn => conn.execute(`ALTER TABLE ${quote(name)} RENAME TO ${quote(n)}`), { big: true });
+    }
+    return n;
+  }
+
+  drop({ name, view }) {
+    return this.change(conn => conn.execute(`DROP ${view ? "VIEW" : "TABLE"} ${quote(name)}`), { big: true });
+  }
+
+  addColumn(info, name, type) {
+    const n = this.#name(name, info.cols.map(c => c.name));
+    return this.change(conn => conn.execute(`ALTER TABLE ${quote(info.name)} ADD COLUMN ${quote(n)} ${type}`), { big: true });
+  }
+
+  renameColumn(info, from, to) {
+    const n = this.#name(to, info.cols.map(c => c.name).filter(c => c != from));
+    return this.change(conn => conn.execute(`ALTER TABLE ${quote(info.name)} RENAME COLUMN ${quote(from)} TO ${quote(n)}`), { big: true });
+  }
+
+  dropColumn(info, name) {
+    return this.change(conn => conn.execute(`ALTER TABLE ${quote(info.name)} DROP COLUMN ${quote(name)}`), { big: true });
+  }
+
+  async importCSV(name, text) {
+    const data = parseCSV(text);
+    if (!data.length) {
+      throw new Error("That file is empty.");
+    }
+    const [head, ...body] = data;
+    const width = Math.min(1000, Math.max(...data.slice(0, 5000).map(r => r.length)));
+    const cols = [];
+    for (let i = 0; i < width; i++) {
+      const base = (head[i] ?? "").trim() || `Column ${i + 1}`;
+      let n = base;
+      for (let k = 2; cols.some(c => c.name.toLowerCase() == n.toLowerCase()) || HIDDEN.test(n); k++) {
+        n = `${base} ${k}`;
+      }
+      cols.push({ name: n, type: guessType(body.map(r => r[i])) });
+    }
+    const taken = (await this.#taken()).map(t => t.toLowerCase());
+    let table = name.trim() || "Imported";
+    for (let k = 2; taken.includes(table.toLowerCase()) || HIDDEN.test(table) || table.toLowerCase() == "reminders"; k++) {
+      table = `${name.trim() || "Imported"} ${k}`;
+    }
+    await this.change(
+      async conn => {
+        await conn.execute(`CREATE TABLE ${quote(table)} (${cols.map(c => `${quote(c.name)} ${c.type}`).join(", ")})`);
+        const sql = `INSERT INTO ${quote(table)} VALUES (${cols.map((_, j) => `:p${j}`).join(", ")})`;
+        const batch = 400;
+        for (let i = 0; i < body.length; i += batch) {
+          await conn.executeCached(sql, body.slice(i, i + batch).map(r => Object.fromEntries(cols.map((c, j) => [`p${j}`, this.coerce(r[j] ?? "", c.type)]))));
+        }
+      },
+      { big: true }
+    );
+    return { table, rows: body.length };
+  }
+
+  async exportCSV(info) {
+    const cols = info.cols.map(c => c.name);
+    return toCSV(cols, await this.rows(`SELECT ${cols.map(quote).join(", ")} FROM ${quote(info.name)}`));
+  }
+
+  // ---- The SQL box ----
+
+  async run(script, max = 1000) {
+    const statements = splitSQL(script);
+    if (!statements.length) {
+      return null;
+    }
+    const reads = s => {
+      const w = s.words;
+      if (w[0] == "SELECT" || w[0] == "VALUES" || w[0] == "EXPLAIN") {
+        return true;
+      }
+      if (w[0] == "WITH") {
+        return !w.some(x => ["INSERT", "UPDATE", "DELETE", "REPLACE"].includes(x));
+      }
+      return w[0] == "PRAGMA" && !w.includes("=");
+    };
+    const alone = s => ["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "VACUUM", "ATTACH", "DETACH", "PRAGMA"].includes(s.words[0]);
+    const started = Date.now();
+    let last = null;
+    this.#stopped = false;
+    const check = () => {
+      // A stopped statement ends quietly, so say it: that also undoes a script.
+      if (this.#stopped) {
+        throw new Error("interrupted");
+      }
+    };
+    const go = async c => {
+      const [[before]] = await this.rows("SELECT total_changes()");
+      for (const [i, s] of statements.entries()) {
+        try {
+          if (reads(s)) {
+            last = await this.#query(c, s, max);
+          } else {
+            await c.execute(s.sql);
+          }
+          check();
+        } catch (e) {
+          e.statement = i;
+          throw e;
+        }
+      }
+      const [[after]] = await this.rows("SELECT total_changes()");
+      return after - before;
+    };
+    let changed = 0;
+    const writes = !statements.every(reads);
+    if (writes) {
+      changed = await this.change(go, { big: true, what: "all", transaction: !statements.some(alone) });
+    } else {
+      await go(await this.conn());
+    }
+    return { ...last, changed, writes, count: statements.length, ms: Date.now() - started };
+  }
+
+  async #query(c, s, max) {
+    let columns = null;
+    if (["SELECT", "WITH", "VALUES"].includes(s.words[0])) {
+      // Async statements don't say what their columns are called; a view does.
+      try {
+        await c.execute(`CREATE TEMP VIEW _komodo_result AS ${s.sql}`);
+        columns = (await c.execute("PRAGMA temp.table_info(_komodo_result)")).map(r => r.getResultByName("name"));
+      } catch {
+      } finally {
+        await c.execute("DROP VIEW IF EXISTS temp._komodo_result");
+      }
+    }
+    const rows = [];
+    let more = false;
+    await c.execute(s.sql, null, (row, cancel) => {
+      if (rows.length >= max) {
+        more = true;
+        cancel();
+        return;
+      }
+      rows.push(Array.from({ length: row.numEntries }, (_, i) => row.getResultByIndex(i)));
+    });
+    columns ??= (rows[0] ?? []).map((_, i) => `${i + 1}`);
+    return { columns: columns.map(n => n.replace(/:\d+$/, "")), rows, more };
+  }
+
+  async stop() {
+    this.#stopped = true;
+    (await this.conn()).interrupt();
+  }
+
+  queries() {
+    return this.rows("SELECT name, sql FROM _komodo_queries ORDER BY name COLLATE NOCASE");
+  }
+
+  saveQuery(name, sql) {
+    return this.change(c => c.execute("INSERT OR REPLACE INTO _komodo_queries VALUES (:name, :sql)", { name: name.trim(), sql }), { what: "queries" });
+  }
+
+  deleteQuery(name) {
+    return this.change(c => c.execute("DELETE FROM _komodo_queries WHERE name = :name", { name }), { what: "queries" });
+  }
+}
+
+export const KomodoTables = new Tables();

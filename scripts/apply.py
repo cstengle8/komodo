@@ -67,12 +67,18 @@ def branding():
         shutil.rmtree(BRAND)
     shutil.copytree(SRC / "browser/branding/unofficial", BRAND)
     icon = master()
+    # A simpler drawing for tabs and the taskbar, where fine detail turns to mush.
+    tiny = ROOT / "branding/icon-small.png"
+    small = Image.open(tiny).convert("RGBA") if tiny.exists() and (ROOT / "branding/icon.png").exists() else icon
+
+    def art(s):
+        return (small if s <= 48 else icon).resize((s, s), Image.LANCZOS)
 
     def fit(size, scale=1.0, bg=None):
         w, h = size
         canvas = Image.new("RGBA", size, bg or (0, 0, 0, 0))
         s = round(min(w, h) * scale)
-        i = icon.resize((s, s), Image.LANCZOS)
+        i = art(s)
         canvas.alpha_composite(i, ((w - s) // 2, (h - s) // 2))
         return canvas
 
@@ -82,8 +88,8 @@ def branding():
             continue
         size = Image.open(f).size
         if f.suffix == ".ico":
-            sizes = [(n, n) for n in (16, 24, 32, 48, 64, 128, 256)]
-            icon.resize((256, 256), Image.LANCZOS).save(f, sizes=sizes)
+            pics = [art(n) for n in ICO_SIZES]
+            pics[-1].save(f, sizes=[(n, n) for n in ICO_SIZES], append_images=pics[:-1])
         elif f.suffix == ".bmp":
             fit(size, 0.8, (255, 255, 255, 255)).convert("RGB").save(f)
         elif f.suffix == ".jpg":
@@ -136,8 +142,26 @@ def branding():
 
 SKIN_FILES = (
     "browser.css", "glass-light.webp", "glass-dark.webp", "glass-ink-light.webp", "glass-ink-dark.webp",
-    "theme-pond.webp", "theme-ink.webp", "theme-still.webp",
+    "theme-pond.webp", "theme-ink.webp", "theme-still.webp", "edge-water.webp", "edge-glass.webp",
+    "logo-smoke.webp", "logo-teal.webp", "logo-amber.webp",
 )
+ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
+
+
+def logos(skin):
+    """The other logos you can pick in Settings: one toolbar picture and one Windows icon each."""
+    made = []
+    for big in sorted((ROOT / "branding/logos").glob("*.png")):
+        if big.stem.endswith("-small"):
+            continue
+        large = Image.open(big).convert("RGBA")
+        tiny = big.with_name(f"{big.stem}-small.png")
+        small = Image.open(tiny).convert("RGBA") if tiny.exists() else large
+        small.resize((108, 108), Image.LANCZOS).save(skin / f"icon-{big.stem}.png")
+        pics = [(small if n <= 48 else large).resize((n, n), Image.LANCZOS) for n in ICO_SIZES]
+        pics[-1].save(skin / f"komodo-{big.stem}.ico", sizes=[(n, n) for n in ICO_SIZES], append_images=pics[:-1])
+        made += [f"icon-{big.stem}.png", f"komodo-{big.stem}.ico"]
+    return made
 
 
 def theme():
@@ -145,11 +169,14 @@ def theme():
     skin.mkdir(exist_ok=True)
     for n in SKIN_FILES:
         shutil.copy(ROOT / "theme" / n, skin / n)
-    shutil.copy(BRAND / "content/about-logo.svg", skin / "icon.svg")
+    small = ROOT / "branding/icon-small.png"
+    pic = Image.open(small).convert("RGBA") if small.exists() and (ROOT / "branding/icon.png").exists() else master()
+    for n in ("icon.png", "icon-smoke.png"):  # the menu button
+        pic.resize((108, 108), Image.LANCZOS).save(skin / n)
     anchor = "  skin/classic/browser/browser-shared.css                      (../shared/browser-shared.css)\n"
     lines = "".join(
         f"  skin/classic/browser/komodo/{n}  (../shared/komodo/{n})\n"
-        for n in ("icon.svg", *SKIN_FILES)
+        for n in ("icon.png", "icon-smoke.png", *logos(skin), *SKIN_FILES)
     )
     edit("browser/themes/shared/jar.inc.mn", anchor, anchor + lines)
     link = '  <link rel="stylesheet" href="chrome://browser/skin/places/editBookmark.css" />\n'
@@ -168,6 +195,11 @@ def theme():
     tab = "browser/extensions/newtab/"
     scene = (ROOT / "theme/scene.js").read_text(encoding="utf-8").replace("%NAME%", NAME)
     (SRC / tab / "data/content/scene.js").write_text(scene, encoding="utf-8", newline="\n")
+    # Lets the page remember how big the pond is
+    edit(
+        tab + "lib/ActivityStream.sys.mjs", "export const PREFS_CONFIG = new Map([\n",
+        'export const PREFS_CONFIG = new Map([\n  ["komodoSize", { title: "Size of the pond on the home page", value: "0.6,0.62", allowSetFromContent: { type: "string" } }],\n',
+    )
     line = "  builtin-addons/newtab/data/content/newtab-render.js (./data/content/newtab-render.js)\n"
     edit(tab + "addon-jar.mn", line, line + line.replace("newtab-render", "scene"))
     line = '    "../data/content/remote-renderer-host.html",\n'
@@ -193,6 +225,45 @@ def theme():
     with words.open("a", encoding="utf-8", newline="\n") as f:
         f.write("\n" + (ROOT / "theme/settings-picker.ftl").read_text(encoding="utf-8").replace("%NAME%", NAME))
     print("theme done")
+
+
+# ---- Notes, tables, reminders -------------------------------------------------
+
+def sidebar():
+    here = ROOT / "theme/sidebar"
+    there = SRC / "browser/base/content/komodo"
+    if there.exists():
+        shutil.rmtree(there)
+    shutil.copytree(here, there)
+    files = sorted(f.relative_to(here).as_posix() for f in here.rglob("*") if f.is_file())
+    anchor = "        content/browser/browser-a11yUtils.js          (content/browser-a11yUtils.js)\n"
+    edit("browser/base/jar.mn", anchor, anchor + "".join(f"        content/browser/komodo/{f} (content/komodo/{f})\n" for f in files))
+
+    # Start it with the browser
+    anchor = "category browser-before-ui-startup moz-src:///browser/modules/ObserverForwarder.sys.mjs ObserverForwarder.init\n"
+    module = "chrome://browser/content/komodo/Komodo.sys.mjs"
+    edit("browser/components/BrowserComponents.manifest", anchor, f"{anchor}category browser-before-ui-startup {module} Komodo.init\n")
+    anchor = "category browser-idle-startup resource://gre/modules/RFPHelper.sys.mjs RFPHelper.init\n"
+    edit("browser/components/BrowserComponents.manifest", anchor, f"{anchor}category browser-idle-startup {module} Komodo.idle\n")
+
+    # Its place in the sidebar and the View menu
+    anchor = '    this.registerPrefSidebar(\n      "browser.ml.chat.enabled",\n'
+    entry = """    this.registerPrefSidebar("komodo.sidebar.enabled", "viewKomodoSidebar", {
+      name: "komodo",
+      elementId: "sidebar-switcher-komodo",
+      url: "chrome://browser/content/komodo/komodo.html",
+      menuId: "menu_komodoSidebar",
+      menuL10nId: "komodo-sidebar",
+      revampL10nId: "komodo-sidebar",
+      iconUrl: "chrome://browser/skin/reader-mode.svg",
+    });
+
+"""
+    edit("browser/components/sidebar/browser-sidebar.js", anchor, entry + anchor)
+    words = SRC / "browser/locales/en-US/browser/sidebar.ftl"
+    with words.open("a", encoding="utf-8", newline="\n") as f:
+        f.write("\n" + (ROOT / "theme/sidebar.ftl").read_text(encoding="utf-8"))
+    print("sidebar done")
 
 
 # ---- Settings, updates, installer --------------------------------------------
@@ -247,5 +318,6 @@ def settings():
 
 branding()
 theme()
+sidebar()
 settings()
 print(f"{NAME} is ready to build")
