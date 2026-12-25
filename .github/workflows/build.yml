@@ -115,6 +115,8 @@ jobs:
         run: /usr/bin/python3 repo/scripts/apply.py "$HOME/firefox" "$GITHUB_REPOSITORY"
       - name: Set up the compilers
         env:
+          # The first try is the fast kind of browser. If that doesn't work out, the next is the plain kind.
+          FAST: ${{ (inputs.attempt || '1') == '1' && '1' || '' }}
           SAFEBROWSING_KEY: ${{ secrets.SAFEBROWSING_KEY }}
         run: |
           cd "$HOME/firefox"
@@ -126,7 +128,12 @@ jobs:
           echo "MOZCONFIG=$HOME/mozconfig" >> "$GITHUB_ENV"
           export MOZCONFIG="$HOME/mozconfig"
           ./mach --no-interactive bootstrap --application-choice browser
-          ./mach configure
+          if ! ./mach configure; then
+            [ "$FAST" = 1 ] || exit 1
+            echo "::warning::The optimized settings didn't work. Going on without them."
+            FAST= bash "$GITHUB_WORKSPACE/repo/scripts/mozconfig.sh" > "$HOME/mozconfig"
+            ./mach configure
+          fi
           df -h /
       - name: Compile
         id: compile
@@ -140,6 +147,8 @@ jobs:
             echo "done=true" >> "$GITHUB_OUTPUT"
           elif [ "$code" = 124 ] || [ "$code" = 137 ]; then
             echo "Ran out of time. What finished is saved, so the next try starts further along."
+          elif [ "$ATTEMPT" = 1 ]; then
+            echo "::warning::The optimized build failed (code $code). Starting over without the optimizations."
           else
             exit "$code"
           fi
