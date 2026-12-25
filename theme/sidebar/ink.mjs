@@ -4,8 +4,9 @@
 
 /**
  * The pen. It draws straight onto the note: into a drawing (an .ink.svg on a
- * line of its own) or over an equation, picture or table. What was meant is
- * decided when the pen lifts, so nothing opens, moves or asks beforehand.
+ * line of its own), over an equation, picture or table, or onto the words. What
+ * was meant is decided when the pen lifts, so nothing opens, moves or asks
+ * beforehand.
  */
 
 const { KomodoVault: Vault, marksFile } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoVault.sys.mjs");
@@ -18,6 +19,9 @@ const SIZES = { pen: [1.6, 2.6, 4.6], hi: [10, 16, 26] };
 const THINGS = ".kd-math, .kd-table, .kd-pic";
 const ROOM = 8; // under the last stroke
 const paths = new WeakMap(); // stroke -> its path data
+const bent = new WeakMap(); // stroke -> {sig, runs, d}, for ink that follows words
+const shown = new WeakMap(); // stroke -> what's on screen, for the eraser
+const MEMORY = 200; // steps of typing after which undo still brings ink back
 
 document.head.append(h("style", {}, ["light", "dark"].map(k =>
   `@media (prefers-color-scheme: ${k}) { :root { ${Ink.COLORS.map((c, i) => `--ink${i}: ${c[k]};`).join(" ")} } }`).join("\n")));
@@ -48,6 +52,9 @@ export class Pen {
   #list = [];
   #byAnchor = new Map(); // anchor -> mark
   #spots = new Map(); // mark -> [from, to] in the note
+  #words = new Map(); // mark on words -> for each part, [[from, to] or null, ...]
+  #before = []; // [{doc, words}], from before typing took words away
+  #tokens = null; // {items, list}
   #fresh = true;
   #undo = [];
   #redo = [];
@@ -60,6 +67,8 @@ export class Pen {
     this.#view = view;
     this.set = { tool: "pen", pen: 0, hi: 4, size: 1, ...JSON.parse(Services.prefs.getStringPref(PREF, "{}")) };
     this.live = svg("svg", { class: "ink-live", "aria-hidden": "true" });
+    this.over = { edit: svg("svg", { class: "ink-words", "aria-hidden": "true" }), read: svg("svg", { class: "ink-words", "aria-hidden": "true" }) };
+    view.scroll.append(this.over.read);
     const tool = (name, pic, label) => button(pic, label, () => this.pick({ tool: name }), { "data-tool": name });
     this.strip = h("div", { class: "ink-strip", role: "toolbar", "aria-label": "Pen", tabindex: "-1" },
       tool("pen", "pen", "Pen (P)"),
@@ -83,7 +92,10 @@ export class Pen {
     addEventListener("pointerup", e => this.#up(e), true);
     addEventListener("pointercancel", e => this.#up(e, true), true);
     addEventListener("keydown", e => this.#key(e), true);
-    new ResizeObserver(() => this.dress()).observe(view.body);
+    const size = new ResizeObserver(() => this.dress());
+    size.observe(view.body);
+    size.observe(view.page);
+    document.fonts.addEventListener("loadingdone", () => this.dress());
     this.pick({});
   }
 
@@ -99,8 +111,9 @@ export class Pen {
   load(ed) {
     this.stop();
     this.#ed = ed;
+    ed.view.scrollDOM.append(this.over.edit);
     this.#fresh = true;
-    this.#spots.clear();
+    this.#forget();
     this.#undo = [];
     this.#redo = [];
     this.#last = null;
@@ -114,6 +127,21 @@ export class Pen {
       this.#list = Ink.anchorsOf(items);
     }
     return this.#list;
+  }
+
+  #forget() {
+    this.#spots.clear();
+    this.#words.clear();
+    this.#before = [];
+  }
+
+  /** The note as words, for ink to hold on to. */
+  get #source() {
+    const { items } = this.#ed;
+    if (this.#tokens?.items != items) {
+      this.#tokens = { items, list: Ink.tokens(this.#ed.value, items) };
+    }
+    return this.#tokens.list;
   }
 
   get #marks() {
@@ -131,6 +159,7 @@ export class Pen {
         const to = u.changes.mapPos(b, -1);
         from < to ? this.#spots.set(m, [from, to]) : this.#spots.delete(m);
       }
+      this.#follow(u);
       if (u.transactions.some(t => t.docChanged && !["undo", "redo", "input.ink"].some(x => t.isUserEvent(x)))) {
         this.#redo = [];
       }
@@ -141,9 +170,106 @@ export class Pen {
     this.dress();
   }
 
+  /** The text changed under ink that sits on words. */
+  #follow(u) {
+    if (!this.#words.size) {
+      return;
+    }
+    const { changes } = u;
+    const old = u.startState.doc;
+    const next = new Map();
+    let lost = false;
+    const move = spot => {
+      if (!spot || spot.length == 3) {
+        // The word was deleted by itself. Whatever is typed in its place takes over.
+        if (!spot) {
+          return null;
+        }
+        const [a, b] = [changes.mapPos(spot[0], -1), changes.mapPos(spot[0], 1)];
+        return a < b && /^\S+$/.test(u.state.sliceDoc(a, b)) ? [a, b] : [a, a, true];
+      }
+      const [a, b] = spot;
+      let from = changes.mapPos(a, 1);
+      let to = changes.mapPos(b, -1);
+      if (from < to) {
+        // Letters added to either end are part of the word.
+        const letter = i => /[\p{L}\p{N}]/u.test(u.state.sliceDoc(i, i + 1));
+        const [low, high] = [changes.mapPos(a, -1), changes.mapPos(b, 1)];
+        while (to < high && letter(to)) {
+          to++;
+        }
+        while (from > low && letter(from - 1)) {
+          from--;
+        }
+        return [from, to];
+      }
+      lost = true;
+      const [x, y] = [changes.mapPos(a, -1), changes.mapPos(b, 1)];
+      if (x < y && y - x < 60 && /^\S+$/.test(u.state.sliceDoc(x, y))) {
+        return [x, y]; // typed over
+      }
+      let near = false;
+      changes.iterChangedRanges((p, q) => (near ||= p <= a && q >= b && p >= a - 1 && q <= b + 1));
+      return near ? [x, x, true] : null;
+    };
+    for (const [m, parts] of this.#words) {
+      const moved = parts.map(list => list.map(move));
+      moved.some(list => list.some(Boolean)) && next.set(m, moved);
+    }
+    if (lost) {
+      this.#before.push({ doc: old, words: this.#words });
+      this.#before.length > MEMORY && this.#before.shift();
+    }
+    this.#words = next;
+    if (this.#before.length && u.transactions.some(t => t.isUserEvent("undo") || t.isUserEvent("redo"))) {
+      const then = this.#before.findLast(b => b.doc.eq(u.state.doc));
+      then?.words.forEach((parts, m) => this.#words.set(m, parts));
+    }
+    this.#renew();
+  }
+
+  /** Writes down where the words are now, for when the note is opened again. */
+  #renew() {
+    const file = this.#marks;
+    if (!file?.list) {
+      return;
+    }
+    const text = this.#ed.value;
+    let any = false;
+    for (const m of file.list) {
+      const parts = this.#words.get(m);
+      parts?.forEach((spots, i) => {
+        const live = spots.map(s => (s?.length == 2 ? s : null));
+        if (!live.some(Boolean)) {
+          return;
+        }
+        const was = m.parts[i];
+        const now = Ink.describe(text, live, was.boxes);
+        if (now.key != was.key || now.pre != was.pre || now.post != was.post || now.at != was.at || now.boxes.some((b, k) => b[0] != was.boxes[k][0])) {
+          m.parts[i] = now;
+          any = true;
+        }
+      });
+    }
+    any && Vault.inkChanged(file.rel, this, true);
+  }
+
+  /** Marks on words that haven't been found in the note yet. */
+  #find() {
+    let text;
+    for (const m of this.#marks?.list ?? []) {
+      if (m.kind == "text" && !this.#words.has(m)) {
+        text ??= this.#ed.value;
+        const parts = m.parts.map(p => Ink.locate(p, text, this.#fresh));
+        parts.every(Boolean) && this.#words.set(m, parts);
+      }
+    }
+  }
+
   /** Which marks belong to what. */
   #sort() {
-    const list = this.#marks?.list;
+    this.#find();
+    const list = this.#marks?.list?.filter(m => m.kind != "text");
     this.#byAnchor = new Map();
     if (!list?.length) {
       this.#fresh = false;
@@ -172,7 +298,7 @@ export class Pen {
       // Read again from disk: what we could undo isn't there any more.
       this.#undo = [];
       this.#redo = [];
-      this.#spots.clear();
+      this.#forget();
       this.#fresh = true;
     }
     this.#sort();
@@ -248,12 +374,289 @@ export class Pen {
     for (const box of root.querySelectorAll(".kd-ink")) {
       this.#drawing(box, rel);
     }
-    if (!this.#byAnchor.size && !root.querySelector(".ink-over")) {
+    if (this.#byAnchor.size || root.querySelector(".ink-over")) {
+      for (const t of this.#things()) {
+        this.#overlay(t);
+      }
+    }
+    if (!this.#dressing) {
+      this.#dressing = true; // measuring can make the editor draw again
+      try {
+        this.#overWords();
+      } finally {
+        this.#dressing = false;
+      }
+    }
+  }
+
+  // ---- Ink on words ----
+
+  #dressing = false;
+
+  /** The scrolling page that ink on words is drawn on, and where it starts. */
+  #sheet() {
+    const { editing, scroll, ed, page } = this.#view;
+    const pane = editing ? ed.view.scrollDOM : scroll;
+    const r = pane.getBoundingClientRect();
+    const text = editing ? ed.view.contentDOM : page;
+    return { pane, x: r.left + pane.clientLeft - pane.scrollLeft, y: r.top + pane.clientTop - pane.scrollTop, col: text.getBoundingClientRect().left + 18 };
+  }
+
+  /** Looks up a word's place on screen, as {x, y (middle), w, h}. */
+  #ruler() {
+    const { editing, ed, page } = this.#view;
+    const { view } = ed;
+    const box = r => ({ x: r.left, y: (r.top + r.bottom) / 2, w: r.right - r.left, h: r.bottom - r.top });
+    if (editing) {
+      let things = null;
+      return ([from, to]) => {
+        things ??= new Map([
+          ...this.#things().map(t => [t.anchor.item.from, () => this.#frame(t).r]),
+          ...this.#drawings().map(el => [this.#ed.items.find(i => i.ink && i.lineFrom == view.posAtDOM(el))?.from, () => el.getBoundingClientRect()]),
+        ]);
+        if (things.has(from)) {
+          return box(things.get(from)());
+        }
+        const a = view.coordsAtPos(from, 1);
+        if (!a) {
+          // Scrolled out of what's drawn: about there.
+          const b = view.lineBlockAt(from);
+          return { x: view.contentDOM.getBoundingClientRect().left + 18, y: view.documentTop + b.top + 12, w: 1, h: 18, far: true };
+        }
+        const b = view.coordsAtPos(to, -1);
+        return box({ left: a.left, top: a.top, bottom: a.bottom, right: b && Math.abs(b.top - a.top) < 4 && b.left > a.left ? b.left : a.left + (to - from) * 7 });
+      };
+    }
+    // The reading view: pair up the note's words with the ones on the page.
+    const out = [];
+    const walk = document.createTreeWalker(page, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, n => {
+      if (n.nodeType == Node.TEXT_NODE) {
+        return NodeFilter.FILTER_ACCEPT;
+      }
+      if (n.matches(".embedded, .props, .ink-chip")) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      const norm = n.matches(".math") ? `$${n.dataset.tex.trim()}` : n.localName == "table" ? "|" : n.matches("img[data-target], .kd-ink") ? `!${n.dataset.target}` : null;
+      if (norm) {
+        out.push({ norm, rect: () => (n.matches(".math") ? this.#frame({ kind: "math", el: n }).r : n.getBoundingClientRect()) });
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_SKIP;
+    });
+    while (walk.nextNode()) {
+      const node = walk.currentNode;
+      for (const m of node.data.matchAll(/\S+/g)) {
+        const norm = Ink.normal(m[0]);
+        norm && out.push({ norm, rect: () => {
+          const range = document.createRange();
+          range.setStart(node, m.index);
+          range.setEnd(node, m.index + m[0].length);
+          return range.getClientRects()[0] ?? range.getBoundingClientRect();
+        } });
+      }
+    }
+    const source = this.#source;
+    const pairs = Ink.align(source, out);
+    return ([from, to]) => {
+      const i = source.findIndex(t => t.from < to && t.to > from);
+      const t = out[pairs.get(i)];
+      return t ? box(t.rect()) : null;
+    };
+  }
+
+  #overWords() {
+    const { editing, ed } = this.#view;
+    const over = this.over[editing ? "edit" : "read"];
+    const list = (this.#marks?.list ?? []).filter(m => m.kind == "text" && this.#words.has(m));
+    if (!list.length) {
+      over.firstChild && over.replaceChildren();
+      over.style.width = "";
       return;
     }
-    for (const t of this.#things()) {
-      this.#overlay(t);
+    const sheet = this.#sheet();
+    const at = this.#ruler();
+    const { from, to } = ed.view.viewport;
+    const under = [];
+    const top = [];
+    let right = 0;
+    for (const m of list) {
+      const parts = this.#words.get(m);
+      const live = parts.flat().filter(s => s?.length == 2);
+      if (editing && !live.some(s => s[1] >= from && s[0] <= to)) {
+        continue;
+      }
+      const now = parts.map(spots => spots.map(s => {
+        const b = s?.length == 2 ? at(s) : null;
+        return b && { ...b, x: b.x - sheet.x, y: b.y - sheet.y };
+      }));
+      const how = Ink.settle(m, now, sheet.col - sheet.x);
+      if (!how) {
+        m.strokes.forEach(s => shown.delete(s));
+        continue;
+      }
+      for (const s of m.strokes) {
+        const { d, runs, dx, dy } = this.#fit(s, how, now);
+        const p = inkPath(s, d);
+        (dx || dy) && p.setAttribute("transform", `translate(${dx} ${dy})`);
+        (s.t == "hi" ? under : top).push(p);
+        shown.set(s, { runs, dx, dy });
+        for (const run of runs) {
+          for (let i = 0; i < run.p.length; i += 2) {
+            right = Math.max(right, run.p[i] + dx + s.w);
+          }
+        }
+      }
     }
+    over.replaceChildren(...under, ...top);
+    // Ink that runs off a narrow page can be scrolled to.
+    over.style.width = right > sheet.pane.clientWidth ? `${Math.ceil(right)}px` : "";
+  }
+
+  /** A stroke as it is now. While its words keep their shape, so does it. */
+  #fit(s, how, now) {
+    if (!how.bend) {
+      paths.has(s) || paths.set(s, Ink.pathOf(s));
+      return { d: paths.get(s), runs: [s], dx: how.dx, dy: how.dy };
+    }
+    const sig = now.flat().map(b => (b ? `${Math.round(b.x)},${Math.round(b.y)}` : "-")).join(" ");
+    let c = bent.get(s);
+    if (c?.sig != sig) {
+      const runs = how.bend(s);
+      bent.set(s, (c = { sig, runs, d: runs.map(run => Ink.pathOf(run)).join("") }));
+    }
+    return { ...c, dx: 0, dy: 0 };
+  }
+
+  /** Every word in sight near these screen bounds, with its place. */
+  #around(b, pad) {
+    const { view } = this.#ed;
+    const at = this.#ruler();
+    const blocks = view.viewportLineBlocks.filter(l => view.documentTop + l.top <= b.y1 + pad && view.documentTop + l.bottom >= b.y0 - pad);
+    if (!blocks.length) {
+      return [];
+    }
+    const [from, to] = [blocks[0].from, blocks.at(-1).to];
+    return this.#source.filter(t => t.from >= from && t.to <= to).map(t => ({ ...t, ...at([t.from, t.to]) }));
+  }
+
+  /**
+   * What a stroke says about the words near it: {mode, parts: [[word, ...], ...]},
+   * or null when it isn't about words.
+   */
+  #meant(s, b, words) {
+    const { p } = s;
+    const [w, h] = [b.x1 - b.x0, b.y1 - b.y0];
+    const reach = Math.hypot(p.at(-2) - p[0], p.at(-1) - p[1]);
+    const loop = reach < (w + h) * 0.35;
+    const cut = (a0, a1, b0, b1) => Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
+    const text = words.filter(o => !o.thing || o.thing == "math");
+    if (s.t == "hi") {
+      const hit = text.filter(o => {
+        for (let i = 0; i < p.length; i += 2) {
+          if (p[i] >= o.x - 1 && p[i] <= o.x + o.w + 1 && Math.abs(p[i + 1] - o.y) < o.h / 2 + 2) {
+            return true;
+          }
+        }
+        return false;
+      });
+      return hit.length ? this.#shape(hit) : null;
+    }
+    // Under or through the words of one row.
+    if (w >= 16 && h <= 16 && h <= Math.max(11, w * 0.08) && !(loop && h > 11)) {
+      const y = (b.y0 + b.y1) / 2;
+      const row = text.filter(o => y >= o.y - o.h / 2 && y <= o.y + o.h / 2 + 7 && (cut(b.x0, b.x1, o.x, o.x + o.w) > o.w * 0.35 || cut(b.x0, b.x1, o.x, o.x + o.w) > w * 0.35));
+      const rows = Ink.rowsOf(row);
+      const best = row.filter((_, i) => rows[i] == rows[0]);
+      if (best.length) {
+        return { mode: "words", parts: [best] };
+      }
+    }
+    // An arrow or a line from one place to another.
+    // It may start from a circle around the word instead of the word itself.
+    const gap = (o, x, y) => Math.hypot(Math.max(o.x - x, x - o.x - o.w, 0), Math.max(Math.abs(y - o.y) - o.h / 2, 0));
+    const end = (x, y) => words.filter(o => gap(o, x, y) < 15).sort((m, n) => gap(m, x, y) - gap(n, x, y) || Math.abs(x - m.x - m.w / 2) - Math.abs(x - n.x - n.w / 2))[0];
+    const [a, z] = [end(p[0], p[1]), end(p.at(-2), p.at(-1))];
+    // Around, or scratched out: it covers whole words.
+    const over = words.filter(o => cut(b.x0, b.x1, o.x, o.x + o.w) > o.w * 0.6 && o.y > b.y0 && o.y < b.y1 && h > o.h * 0.55);
+    if (a && z && a != z && reach > 45 && !loop && (Math.abs(a.y - z.y) > Math.max(a.h, z.h) * 0.6 || h > 26)) {
+      return { mode: "link", parts: [[a], [z]] };
+    }
+    if (over.length && (loop || Ink.rowsOf(over).every(n => !n))) {
+      return this.#shape(over);
+    }
+    return null;
+  }
+
+  #shape(words) {
+    return { mode: Ink.rowsOf(words).some(Boolean) ? "block" : "words", parts: [words] };
+  }
+
+  /** Puts a stroke on words. mark: one that's already there to add it to. */
+  #ontoWords(s, meant, mark = null) {
+    const file = this.#marks;
+    if (!file?.list) {
+      toast("The ink saved for this note can't be read, so I've left it alone.", null, { error: true });
+      return false;
+    }
+    const sheet = this.#sheet();
+    let m = mark;
+    let stroke;
+    if (m) {
+      const { dx, dy } = shown.get(m.strokes[0]);
+      stroke = this.#local(s, sheet.x + dx, sheet.y + dy, 1);
+    } else {
+      // Measured from the first word, so the numbers stay small.
+      const [ox, oy] = [meant.parts[0][0].x, meant.parts[0][0].y];
+      const text = this.#ed.value;
+      const spots = meant.parts.map(list => list.map(o => [o.from, o.to]));
+      m = {
+        kind: "text",
+        mode: meant.mode,
+        col: sheet.col - ox,
+        parts: meant.parts.map((list, i) => Ink.describe(text, spots[i], list.map(o => [0, 0, o.x - ox, o.y - oy, o.w, o.h]))),
+        strokes: [],
+      };
+      this.#words.set(m, spots);
+      stroke = this.#local(s, ox, oy, 1);
+    }
+    this.#run({
+      rel: file.rel,
+      do: () => {
+        m.strokes.push(stroke);
+        file.list.includes(m) || file.list.push(m);
+      },
+      undo: () => {
+        this.#remove(m.strokes, stroke);
+        m.strokes.length || this.#remove(file.list, m);
+      },
+    });
+    this.#last = { mark: m, time: Date.now(), b: Ink.bounds([s]), loose: m.mode == "pin" || m.mode == "side" };
+    return true;
+  }
+
+  /** Writing that isn't on any word in particular holds on to the closest one. */
+  #beside(s, b) {
+    let words = [];
+    for (const pad of [30, 160, 1e5]) {
+      words = this.#around(b, pad).filter(o => !o.far);
+      if (words.length) {
+        break;
+      }
+    }
+    if (!words.length) {
+      return false;
+    }
+    const [x, y] = [(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2];
+    const far = o => Math.hypot(Math.max(o.x - x, x - o.x - o.w, 0) * 0.35, Math.max(Math.abs(y - o.y) - o.h / 2, 0));
+    const word = words.sort((m, n) => far(m) - far(n))[0];
+    if (word.thing && word.thing != "ink" && word.thing != "math") {
+      const t = this.#things().find(o => o.anchor.item.from == word.from);
+      return t ? this.#ontoThing({ ...t, ...this.#frame(t) }, s) : false;
+    }
+    // Out in the margin it lines up with the page. Next to a sentence it goes with the sentence.
+    const { col } = this.#sheet();
+    const out = x < col || x > col + this.#ed.view.contentDOM.getBoundingClientRect().width - 36;
+    return this.#ontoWords(s, { mode: out ? "side" : "pin", parts: [[word]] });
   }
 
   #overlay(t) {
@@ -604,6 +1007,7 @@ export class Pen {
     const { p } = s;
     const [x, y] = p;
     const b = Ink.bounds([s]);
+    this.#ed.resized(true);
     const things = this.#things().map(t => ({ ...t, ...this.#frame(t), row: t.el.getBoundingClientRect() }));
     const boxes = this.#drawings().map(el => ({ el, r: el.getBoundingClientRect() }));
     const inside = (r, px, py, m = 0) => px >= r.left - m && px <= r.right + m && py >= r.top - m && py <= r.bottom + m;
@@ -614,21 +1018,65 @@ export class Pen {
     if (box) {
       return this.#intoBox(box.el, s);
     }
-    let thing = things.find(t => inside(t.r, x, y, 4)) ??
-      things.find(t => (t.kind == "picture" || t.el.localName != "span") && y >= t.row.top && y <= t.row.bottom);
+    const down = things.find(t => inside(t.r, x, y, 4));
+    if (down && down.kind != "math") {
+      const [ex, ey] = p.slice(-2);
+      if (inside(down.r, ex, ey, 40)) {
+        return this.#ontoThing(down, s);
+      }
+    }
+
+    // Writing: small strokes that carry on where the last one was.
+    const last = this.#last;
+    const near = last?.b && Date.now() - last.time < 5000 && b.x0 < last.b.x1 + 34 && b.x1 > last.b.x0 - 34 && b.y0 < last.b.y1 + 26 && b.y1 > last.b.y0 - 26;
+    const small = b.x1 - b.x0 < 46 && b.y1 - b.y0 < 46;
+    if (near && small && s.t != "hi" && last.loose && this.#marks?.list?.includes(last.mark) && shown.has(last.mark.strokes[0])) {
+      return this.#ontoWords(s, null, last.mark);
+    }
+    // An arrow's head goes with the end that it's on.
+    if (near && small && s.t != "hi" && last.mark?.mode == "link" && this.#words.has(last.mark)) {
+      const tip = last.tip ?? last.b;
+      const which = Math.hypot(x - tip.x0, y - tip.y0) < Math.hypot(x - tip.x1, y - tip.y1) ? 0 : 1;
+      const part = last.mark.parts[which];
+      const word = this.#around(b, 60).find(o => o.from == this.#words.get(last.mark)[which][0]?.[0]);
+      if (part && word) {
+        const keep = { ...last, time: Date.now() };
+        const ok = this.#ontoWords(s, { mode: "pin", parts: [[word]] });
+        this.#last = keep;
+        return ok;
+      }
+    }
+
+    // What it says about the words, or about the one equation or picture it's on.
+    const words = this.#around(b, 18).filter(o => !o.far);
+    const meant = this.#meant(s, b, words);
+    if (meant) {
+      const all = meant.parts.flat();
+      const only = all.length == 1 && all[0].thing && things.find(t => t.anchor.item.from == all[0].from);
+      if (only) {
+        return this.#ontoThing(only, s);
+      }
+      const done = this.#ontoWords(s, meant);
+      if (meant.mode == "link" && done) {
+        this.#last.tip = { x0: x, y0: y, x1: p.at(-2), y1: p.at(-1) };
+      }
+      return done;
+    }
+
+    let thing = down ?? things.find(t => (t.kind == "picture" || t.el.localName != "span") && y >= t.row.top && y <= t.row.bottom);
     // Carrying on beside something that was marked a moment ago.
     const roomy = !thing && this.#roomy(y);
-    if (!thing && !roomy && this.#last?.mark && Date.now() - this.#last.time < 6000) {
-      const t = things.find(o => o.mark == this.#last.mark);
+    if (!thing && !roomy && last?.mark && last.mark.kind != "text" && Date.now() - last.time < 6000) {
+      const t = things.find(o => o.mark == last.mark);
       if (t) {
         const k = this.#scale(t, t.r);
         const i = Ink.bounds(t.mark.strokes);
-        const near = { left: Math.min(t.r.left, t.x + i.x0 * k), right: Math.max(t.r.right, t.x + i.x1 * k), top: Math.min(t.r.top, t.y + i.y0 * k), bottom: Math.max(t.r.bottom, t.y + i.y1 * k) };
-        thing = inside(near, x, y, 30) ? t : null;
+        const reach = { left: Math.min(t.r.left, t.x + i.x0 * k), right: Math.max(t.r.right, t.x + i.x1 * k), top: Math.min(t.r.top, t.y + i.y0 * k), bottom: Math.max(t.r.bottom, t.y + i.y1 * k) };
+        thing = inside(reach, x, y, 30) ? t : null;
       }
     }
-    // Then what it went around or across. Where someone left room to draw, only around counts.
-    thing ??= things.filter(t => !roomy || inside({ left: b.x0, right: b.x1, top: b.y0, bottom: b.y1 }, t.r.left + t.r.width / 2, t.r.top + t.r.height / 2)).map(t => [over(t.r) / Math.max(1, t.r.width * t.r.height), t]).filter(o => o[0] > 0.02).sort((m, n) => n[0] - m[0])[0]?.[1];
+    // Then what it crossed. Where someone left room to draw, that doesn't count.
+    thing ??= roomy ? null : things.map(t => [over(t.r) / Math.max(1, t.r.width * t.r.height), t]).filter(o => o[0] > 0.02).sort((m, n) => n[0] - m[0])[0]?.[1];
     if (thing) {
       return this.#ontoThing(thing, s);
     }
@@ -636,7 +1084,13 @@ export class Pen {
     if (crossed) {
       return this.#intoBox(crossed.el, s);
     }
-    return this.#newSpace(s);
+    if (roomy) {
+      // An arrow from the empty space up to a word still belongs to the word.
+      const [ex, ey] = p.slice(-2);
+      const word = words.find(o => !o.thing && ex >= o.x - 3 && ex <= o.x + o.w + 3 && Math.abs(ey - o.y) <= o.h / 2 + 5);
+      return word ? this.#ontoWords(s, { mode: "pin", parts: [[word]] }) : this.#newSpace([s]);
+    }
+    return this.#beside(s, b) || this.#newSpace([s]);
   }
 
   #ontoThing(t, s) {
@@ -667,7 +1121,7 @@ export class Pen {
         m.strokes.length || this.#remove(file.list, m);
       },
     });
-    this.#last = { mark: m, time: Date.now() };
+    this.#last = { mark: m, time: Date.now(), b: Ink.bounds([s]) };
     return true;
   }
 
@@ -709,21 +1163,15 @@ export class Pen {
     return n == doc.lines || empty(n - 1) || empty(n + 1);
   }
 
-  #newSpace(s) {
-    const { doc } = this.#ed.view.state;
-    let spot = this.#blank(s.p[1]);
+  /** strokes: in screen coordinates. from: a mark that they're taken out of. */
+  #newSpace(strokes, from = null) {
+    const { view } = this.#ed;
+    const { doc } = view.state;
+    const top = Ink.bounds(strokes).y0;
+    let spot = this.#blank(from ? top : strokes[0].p[1]);
     if (!spot) {
-      // Came down on words, but nearly all of it is on an empty line.
-      const ys = s.p.filter((_, i) => i % 2);
-      const empty = ys.map(y => this.#blank(y)).filter(Boolean);
-      spot = empty.length > ys.length * 0.6 ? empty.sort((a, b) => a.line.from - b.line.from)[0] : null;
-    }
-    if (!spot) {
-      if (Date.now() - (this.hinted ?? 0) > 8000) {
-        this.hinted = Date.now();
-        toast("The pen can't mark words yet. Draw on an empty line, an equation, a picture or a table.", null, { time: 5000 });
-      }
-      return false;
+      const line = doc.lineAt(view.lineBlockAtHeight(top - view.documentTop).to);
+      spot = { line, past: true };
     }
     // Only empty lines between here and the drawing above: it's the same drawing.
     let n = spot.line.number;
@@ -731,35 +1179,40 @@ export class Pen {
       n--;
     }
     const above = this.#ed.items.find(i => i.ink && i.lineFrom == doc.line(n).from);
-    const box = above && this.#drawings().find(el => this.#ed.view.posAtDOM(el) == above.lineFrom);
+    const box = !from && above && this.#drawings().find(el => this.#ed.view.posAtDOM(el) == above.lineFrom);
     if (box) {
-      return this.#intoBox(box, s);
+      return this.#intoBox(box, strokes[0]);
     }
 
     const { rel, name } = Vault.newInk();
     const { list } = Vault.inkAt(rel);
     const full = spot.line.text.trim();
     const at = full ? spot.line.to : spot.line.from;
-    const text = `${full ? "\n\n" : ""}![[${name}]]\n`;
+    const text = `${full ? "\n\n" : ""}![[${name}]]${full && spot.line.number < doc.lines ? "" : "\n"}`;
+    const file = this.#marks;
     this.#last = { rel };
-    let stroke = null;
+    let mine = null;
     this.#run({
       rel,
+      rels: from ? [rel, file.rel] : [rel],
       do: () => {
         Vault.keepInk(rel);
-        stroke && list.push(stroke);
+        from && this.#remove(file.list, from);
+        mine && list.push(...mine);
         this.#ed.splice(at, at, text);
-        if (!stroke) {
+        if (!mine) {
           const el = this.#drawings().find(o => o.inkRel == rel);
-          const r = el.getBoundingClientRect();
-          stroke = this.#local(s, r.left, r.top, el.inkScale);
-          list.push(stroke);
+          const r = el?.getBoundingClientRect() ?? { left: Ink.bounds(strokes).x0, top };
+          const y = from ? top - 6 : r.top; // what moves here starts at the top
+          mine = strokes.map(s => this.#local(s, r.left, y, el?.inkScale ?? 1));
+          list.push(...mine);
         }
       },
       undo: () => {
-        this.#remove(list, stroke);
+        mine.forEach(s => this.#remove(list, s));
         this.#ed.splice(at, at + text.length, "");
         Vault.dropInk(rel);
+        from && file.list.push(from);
       },
     });
     return true;
@@ -776,7 +1229,12 @@ export class Pen {
     let any = false;
     const sweep = (list, x, y, k, owner) => {
       for (const s of [...list]) {
-        if (spots.some(([a, b]) => Ink.hits(s, (a - x) / k, (b - y) / k, 5 / k))) {
+        const now = owner.words && shown.get(s);
+        if (owner.words && !now) {
+          continue;
+        }
+        const on = ([a, b]) => (now ? now.runs.some(run => Ink.hits(run, a - x - now.dx, b - y - now.dy, 5)) : Ink.hits(s, (a - x) / k, (b - y) / k, 5 / k));
+        if (spots.some(on)) {
           this.#stroke.wiped.push({ ...owner, list, s, i: list.indexOf(s) });
           this.#remove(list, s);
           any = true;
@@ -791,6 +1249,12 @@ export class Pen {
       if (t.mark) {
         const f = this.#frame(t);
         sweep(t.mark.strokes, f.x, f.y, this.#scale(t, f.r), { mark: t.mark, rel: this.#marks.rel });
+      }
+    }
+    const sheet = this.#sheet();
+    for (const m of this.#marks?.list ? [...this.#marks.list] : []) {
+      if (m.kind == "text" && this.#words.has(m)) {
+        sweep(m.strokes, sheet.x, sheet.y, 1, { mark: m, rel: this.#marks.rel, words: true });
       }
     }
     any && this.dress();
@@ -850,7 +1314,7 @@ export class Pen {
   }
 
   /** What's under the mouse, for the right-click menu. */
-  menuFor(target) {
+  menuFor(target, x, y) {
     const box = target.closest(".kd-ink");
     if (box && !this.#ed.readOnly) {
       const { view } = this.#ed;
@@ -859,6 +1323,24 @@ export class Pen {
         view.dispatch({ changes: { from: line.from, to: Math.min(line.to + 1, view.state.doc.length) }, userEvent: "delete" });
         toast("Drawing removed", { label: "Undo", run: () => this.#ed.history("Undo") });
       } }, null];
+    }
+    const sheet = this.#sheet();
+    const m = this.#marks?.list?.findLast(o => o.kind == "text" && this.#words.has(o) && o.strokes.some(s => {
+      const now = shown.get(s);
+      return now?.runs.some(run => Ink.hits(run, x - sheet.x - now.dx, y - sheet.y - now.dy, 7));
+    }));
+    if (m && !this.#ed.readOnly) {
+      return [
+        { label: "Clear ink", run: () => this.clear(m) },
+        (m.mode == "pin" || m.mode == "side") && { label: "Give it its own space", run: () => {
+          this.#ed.resized(true);
+          this.#newSpace(m.strokes.map(s => {
+            const now = shown.get(s);
+            return { ...s, p: s.p.map((n, i) => n + (i % 2 ? sheet.y + now.dy : sheet.x + now.dx)) };
+          }), m);
+        } },
+        null,
+      ].filter(o => o !== false);
     }
     const host = target.closest(".ink-host");
     const t = host && this.#things().find(x => x.el == host || host.contains(x.el));

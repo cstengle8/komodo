@@ -514,7 +514,7 @@ export class NotesView {
     e.preventDefault();
     const has = !!this.ed.selected();
     menu(null, [
-      ...this.pen.menuFor(e.target),
+      ...this.pen.menuFor(e.target, e.clientX, e.clientY),
       has && { label: "Cut", run: () => { this.ed.focus(); document.execCommand("cut"); } },
       has && { label: "Copy", run: () => { this.ed.focus(); document.execCommand("copy"); } },
       { label: "Paste", run: async () => this.ed.insert(await navigator.clipboard.readText()) },

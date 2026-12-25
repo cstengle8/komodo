@@ -570,7 +570,7 @@ class Vault {
   }
 
   /** Call after changing a list. Saves itself shortly after. */
-  inkChanged(rel, source) {
+  inkChanged(rel, source, quiet = false) {
     const ink = this.#ink.get(rel);
     if (!ink?.list) {
       return;
@@ -580,7 +580,7 @@ class Vault {
       clearTimeout(ink.timer);
       ink.timer = setTimeout(() => this.#saveInk(ink), SAVE_AFTER);
     }
-    this.#tell({ type: "ink", rel, source });
+    quiet || this.#tell({ type: "ink", rel, source });
   }
 
   /** Undo brought it back. */

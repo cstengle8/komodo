@@ -123,13 +123,26 @@ export function fromSVG(text) {
   }
 }
 
-/** Marks on things: [{kind, key, n, was?, stale?, w, h, strokes}]. */
+/**
+ * Marks on things: [{kind, key, n, was?, stale?, w, h, strokes}]
+ * and on words: [{kind: "text", mode, col?, parts, strokes}], see below.
+ */
 export const toJSON = marks =>
-  `${JSON.stringify({ v: 1, about: "Ink drawn over equations, pictures and tables in the note next to this file", marks: marks.map(m => ({ ...m, strokes: m.strokes.map(plain) })) })}\n`;
+  `${JSON.stringify({ v: 1, about: "Ink drawn over the words, equations, pictures and tables in the note next to this file", marks: marks.map(m => ({ ...m, ...(m.parts ? { parts: m.parts.map(p => ({ ...p, boxes: p.boxes.map(b => b.map(r1)) })) } : {}), strokes: m.strokes.map(plain) })) })}\n`;
 
 export function fromJSON(text) {
   const { marks } = JSON.parse(text);
-  return (Array.isArray(marks) ? marks : [])
+  const all = Array.isArray(marks) ? marks : [];
+  const words = all.filter(m => m?.kind == "text" && MODES.includes(m.mode) && Array.isArray(m.parts) && m.parts.length == (m.mode == "link" ? 2 : 1) &&
+    m.parts.every(p => typeof p.key == "string" && Array.isArray(p.boxes) && p.boxes.length && p.boxes.every(b => Array.isArray(b) && b.length == 6 && b.every(Number.isFinite))))
+    .map(m => ({
+      kind: "text",
+      mode: m.mode,
+      col: Number(m.col) || 0,
+      parts: m.parts.map(p => ({ key: p.key, pre: String(p.pre ?? ""), post: String(p.post ?? ""), at: Number(p.at) || 0, boxes: p.boxes })),
+      strokes: cleanStrokes(m.strokes),
+    }));
+  return all
     .filter(m => m && ["math", "picture", "table"].includes(m.kind) && typeof m.key == "string")
     .map(m => ({
       kind: m.kind,
@@ -142,6 +155,7 @@ export function fromJSON(text) {
       h: Number(m.h) || 1,
       strokes: cleanStrokes(m.strokes),
     }))
+    .concat(words)
     .filter(m => m.strokes.length);
 }
 
@@ -235,4 +249,271 @@ export function match(anchors, marks, known = null, loose = false) {
     }
   }
   return { map, changed };
+}
+
+// ---- Ink on words ----
+//
+// A mark on words remembers where each word was when it was drawn. To show it
+// again, every point goes along with its word. Nothing moved: exactly the same
+// stroke. A word was added in between: the line stretches over it. The words
+// wrapped: the line breaks where they do.
+//
+// mode: "words"  underline, circle, strike, highlight on one row
+//       "block"  around several rows
+//       "link"   from one place to another, both ends stay put (two parts)
+//       "pin"    writing that hangs on to the nearest word
+//       "side"   writing beside the text: keeps its distance from the column
+// part: {key, pre, post, at, boxes}: the text, what's around it, and for each
+// word [offset in key (-1: deleted), length, x, middle, width, height].
+
+const MODES = ["words", "block", "link", "pin", "side"];
+const AROUND = 32;
+
+/**
+ * The words of a note without its Markdown, in order: [{from, to, norm, thing?}].
+ * An equation, picture or table counts as one word.
+ */
+export function tokens(text, items) {
+  const holes = [];
+  const out = [];
+  const hide = (a, b) => a < b && holes.push([a, b]);
+  for (const i of items) {
+    switch (i.type) {
+      case "math":
+      case "table":
+      case "picture":
+        out.push({ from: i.from, to: i.to, thing: i.ink ? "ink" : i.type, norm: i.type == "math" ? `$${i.tex.trim()}` : i.type == "table" ? "|" : `!${i.target}` });
+        hide(i.from, i.to);
+        break;
+      case "props":
+      case "comment":
+      case "bullet":
+      case "tick":
+      case "rule":
+        hide(i.from, i.to);
+        break;
+      case "wiki":
+      case "link":
+        hide(i.from, i.inner[0]);
+        hide(i.inner[1], i.to);
+        break;
+      case "quote":
+        i.call && hide(i.call.from, i.call.to);
+        break;
+      case "code":
+      case "strong":
+      case "em":
+      case "strike":
+      case "mark":
+        hide(i.from, i.from + i.mark);
+        hide(i.to - i.mark, i.to);
+    }
+  }
+  let bare = "";
+  for (const [a, b] of holes.sort((x, y) => x[0] - y[0])) {
+    if (b > bare.length) {
+      bare += text.slice(bare.length, Math.max(a, bare.length));
+      bare += " ".repeat(b - bare.length);
+    }
+  }
+  bare += text.slice(bare.length);
+  for (const m of bare.matchAll(/\S+/g)) {
+    const norm = normal(m[0]);
+    norm && out.push({ from: m.index, to: m.index + m[0].length, norm });
+  }
+  return out.sort((a, b) => a.from - b.from);
+}
+
+export const normal = s => s.replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
+
+/** Pairs the note's words with the ones on the rendered page: Map(i -> j). */
+export function align(source, shown) {
+  const map = new Map();
+  let j = 0;
+  for (let i = 0; i < source.length && j < shown.length; i++) {
+    const last = Math.min(shown.length, j + 80);
+    for (let k = j; k < last; k++) {
+      // Skipping ahead takes two in a row, or "the" would run away with it.
+      if (shown[k].norm == source[i].norm && (k == j || source[i].thing || !source[i + 1] || shown[k + 1]?.norm == source[i + 1].norm)) {
+        map.set(i, k);
+        j = k + 1;
+        break;
+      }
+    }
+  }
+  return map;
+}
+
+/** Where the words of a part are now, from what's known about them. */
+export function describe(text, spots, boxes) {
+  const alive = spots.filter(Boolean);
+  const from = Math.min(...alive.map(s => s[0]));
+  const to = Math.max(...alive.map(s => s[1]));
+  return {
+    key: text.slice(from, to),
+    pre: text.slice(Math.max(0, from - AROUND), from),
+    post: text.slice(to, to + AROUND),
+    at: from,
+    boxes: boxes.map((b, i) => (spots[i] ? [spots[i][0] - from, spots[i][1] - spots[i][0], ...b.slice(2)] : [-1, 0, ...b.slice(2)])),
+  };
+}
+
+/**
+ * Finds a part's words in the note: [[from, to] or null, ...], or null if they
+ * aren't there. fresh: the note may have been edited somewhere else since.
+ */
+export function locate({ key, pre, post, at, boxes }, text, fresh) {
+  const place = from => boxes.map(b => (b[0] < 0 ? null : [from + b[0], from + b[0] + b[1]]));
+  let best = -1;
+  let top = -1;
+  let count = 0;
+  for (let i = text.indexOf(key); i >= 0 && key && count < 500; i = text.indexOf(key, i + 1)) {
+    count++;
+    let a = 0;
+    while (a < pre.length && text[i - 1 - a] === pre[pre.length - 1 - a]) {
+      a++;
+    }
+    let b = 0;
+    while (b < post.length && text[i + key.length + b] === post[b]) {
+      b++;
+    }
+    const score = a + b;
+    if (score > top || (score == top && Math.abs(i - at) < Math.abs(best - at))) {
+      best = i;
+      top = score;
+    }
+  }
+  const whole = pre.length + post.length;
+  if (best >= 0 && (top >= Math.min(whole, fresh ? 5 : 12) || (count == 1 && key.length >= (fresh ? 4 : 16)))) {
+    return place(best);
+  }
+  if (!fresh) {
+    return null;
+  }
+  // The words themselves changed. What's before and after says where to look.
+  const head = pre.slice(-14);
+  const tail = post.slice(0, 14);
+  const a = head.trim().length < 4 ? -1 : text.indexOf(head);
+  const b = tail.trim().length < 4 ? -1 : text.indexOf(tail, Math.max(0, a + head.length));
+  if (a < 0 && b < 0) {
+    return null;
+  }
+  const from = a < 0 ? Math.max(0, b - key.length - 40) : a + head.length;
+  const to = b < 0 ? Math.min(text.length, from + key.length + 40) : b;
+  if (to <= from || to - from > key.length * 2 + 80) {
+    return null;
+  }
+  let i = from;
+  const out = boxes.map(box => {
+    const word = box[0] < 0 ? "" : key.slice(box[0], box[0] + box[1]);
+    const k = word ? text.indexOf(word, i) : -1;
+    if (k < 0 || k + word.length > to) {
+      return null;
+    }
+    i = k + word.length;
+    return [k, i];
+  });
+  return out.some(Boolean) ? out : null;
+}
+
+/** Which row each box is on, numbered from the top. */
+export function rowsOf(list) {
+  const rows = [];
+  return list.map(b => {
+    if (!b) {
+      return -1;
+    }
+    let i = rows.findIndex(r => Math.abs(r.y - b.y) < Math.max(4, Math.min(r.h, b.h) * 0.6));
+    if (i < 0) {
+      i = rows.push(b) - 1;
+    }
+    return i;
+  });
+}
+
+const boxOf = b => ({ x: b[2], y: b[3], w: b[4], h: b[5] });
+const union = list => ({
+  x0: Math.min(...list.map(b => b.x)), x1: Math.max(...list.map(b => b.x + b.w)),
+  y0: Math.min(...list.map(b => b.y - b.h / 2)), y1: Math.max(...list.map(b => b.y + b.h / 2)),
+});
+const span = (v, a0, a1, b0, b1) => (v <= a0 ? v + b0 - a0 : v >= a1 ? v + b1 - a1 : b0 + ((v - a0) * (b1 - b0)) / (a1 - a0));
+
+/**
+ * now: for each part, where its words are, [{x, y (middle), w, h} or null].
+ * Returns {dx, dy} when the whole thing just moved, else {bend(stroke) -> strokes}.
+ */
+export function settle(mark, now, col) {
+  const was = mark.parts.map(p => p.boxes.map(boxOf));
+  const dead = mark.parts[0].boxes.map(b => b[0] < 0);
+  const cur = now[0];
+  const have = cur.map((b, i) => (b ? i : -1)).filter(i => i >= 0);
+  if (!have.length || (mark.mode == "link" && !now[1][0])) {
+    return null;
+  }
+  const at = have.map(i => ({ x: cur[i].x - was[0][i].x, y: cur[i].y - was[0][i].y }));
+  if (mark.mode == "pin") {
+    return { dx: at[0].x, dy: at[0].y };
+  }
+  if (mark.mode == "side") {
+    return { dx: col - mark.col, dy: at[0].y };
+  }
+  const same = (a, b) => Math.abs(a.x - b.x) < 0.7 && Math.abs(a.y - b.y) < 0.7;
+  if (mark.mode == "link") {
+    const end = { x: now[1][0].x - was[1][0].x, y: now[1][0].y - was[1][0].y };
+    if (same(at[0], end)) {
+      return { dx: end.x, dy: end.y };
+    }
+    return { bend: s => {
+      let len = 0;
+      const far = [0];
+      for (let i = 2; i < s.p.length; i += 2) {
+        far.push((len += Math.hypot(s.p[i] - s.p[i - 2], s.p[i + 1] - s.p[i - 1])));
+      }
+      return [{ ...s, p: s.p.map((n, i) => {
+        const k = len ? far[i >> 1] / len : 0;
+        return i % 2 ? n + at[0].y + (end.y - at[0].y) * k : n + at[0].x + (end.x - at[0].x) * k;
+      }) }];
+    } };
+  }
+  if (have.length == cur.length && at.every(d => same(d, at[0]))) {
+    return { dx: at[0].x, dy: at[0].y };
+  }
+  if (mark.mode == "block") {
+    const a = union(have.map(i => was[0][i]));
+    const b = union(have.map(i => cur[i]));
+    return { bend: s => [{ ...s, p: s.p.map((n, i) => (i % 2 ? span(n, a.y0, a.y1, b.y0, b.y1) : span(n, a.x0, a.x1, b.x0, b.x1))) }] };
+  }
+  const row = rowsOf(cur);
+  const last = was[0].length - 1;
+  return { bend: s => {
+    const runs = [];
+    let run = null;
+    let on = -1;
+    for (let i = 0; i < s.p.length; i += 2) {
+      const [x, y] = [s.p[i], s.p[i + 1]];
+      // The word this point was over, under or next to.
+      let k = 0;
+      let near = Infinity;
+      was[0].forEach((b, n) => {
+        const d = Math.max(b.x - x, x - b.x - b.w, 0);
+        if (d < near) {
+          [near, k] = [d, n];
+        }
+      });
+      if (dead[k] && k > 0 && k < last) {
+        continue; // that word is gone, and its bit of ink with it
+      }
+      if (!cur[k]) {
+        k = have.reduce((m, n) => (Math.abs(n - k) < Math.abs(m - k) ? n : m));
+      }
+      const d = at[have.indexOf(k)];
+      if (!run || row[k] != on) {
+        runs.push((run = { ...s, p: [], ...(s.f ? { f: [] } : {}) }));
+        on = row[k];
+      }
+      run.p.push(x + d.x, y + d.y);
+      run.f?.push(s.f[i / 2]);
+    }
+    return runs;
+  } };
 }

@@ -1255,6 +1255,17 @@ dialog {
   transition: opacity .2s;
   &.stale { opacity: .3; }
 }
+.ink-words {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 2;
+}
+.scroll { position: relative; }
 .ink-chip {
   position: absolute;
   right: 0;
