@@ -143,7 +143,7 @@ def branding():
 SKIN_FILES = (
     "browser.css", "glass-light.webp", "glass-dark.webp", "glass-ink-light.webp", "glass-ink-dark.webp",
     "theme-pond.webp", "theme-ink.webp", "theme-still.webp", "edge-water.webp", "edge-glass.webp",
-    "logo-smoke.webp", "logo-teal.webp", "logo-amber.webp",
+    "logo-smoke.webp", "logo-teal.webp", "logo-amber.webp", "keyboard.svg",
 )
 ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
@@ -224,6 +224,35 @@ def theme():
     words = SRC / "browser/locales/en-US/browser/preferences/preferences.ftl"
     with words.open("a", encoding="utf-8", newline="\n") as f:
         f.write("\n" + (ROOT / "theme/settings-picker.ftl").read_text(encoding="utf-8").replace("%NAME%", NAME))
+
+    # Settings > Shortcuts
+    line = "   content/browser/preferences/config/accessibility.mjs                 (config/accessibility.mjs)\n"
+    edit(prefs + "jar.mn", line, line + "   content/browser/preferences/config/komodo-shortcuts.mjs              (config/komodo-shortcuts.mjs)\n")
+    shutil.copy(ROOT / "theme/settings-shortcuts.mjs", SRC / prefs / "config/komodo-shortcuts.mjs")
+    line = '  ai: {\n    l10nId: "preferences-ai-controls-header3",\n'
+    edit(prefs + "preferences.js", line, """  komodoShortcuts: {
+    l10nId: "komodo-shortcuts-header",
+    groupIds: ["komodoKeysAnywhere", "komodoKeysPen", "komodoKeysNotes", "komodoKeysTables", "komodoKeysProjects", "komodoKeysGraph"],
+    module: "chrome://browser/content/preferences/config/komodo-shortcuts.mjs",
+    iconSrc: "chrome://browser/skin/komodo/keyboard.svg",
+    visible: () => true,
+  },
+""" + line)
+    line = '      <html:moz-page-nav-button id="category-downloads"\n'
+    edit(prefs + "preferences.xhtml", line, """      <html:moz-page-nav-button id="category-komodo-shortcuts"
+        view="paneKomodoShortcuts"
+        iconsrc="chrome://browser/skin/komodo/keyboard.svg"
+        data-l10n-id="pane-komodo-shortcuts-title">
+      </html:moz-page-nav-button>
+""" + line)
+    with words.open("a", encoding="utf-8", newline="\n") as f:
+        f.write("\n" + (ROOT / "theme/settings-shortcuts.ftl").read_text(encoding="utf-8"))
+    # and in Firefox's own list of keys
+    line = '    cat = keys["customkeys-category-navigation"] = {};\n'
+    edit("browser/components/customkeys/CustomKeysParent.sys.mjs", line, """    cat = keys.Komodo = {};
+    add(cat, "key_komodo", "Open or close the Komodo sidebar");
+    add(cat, "key_komodoPen", "Pen on or off");
+""" + line)
     print("theme done")
 
 
@@ -270,6 +299,12 @@ def sidebar():
 
 
 # ---- Settings, updates, installer --------------------------------------------
+
+def web_name():
+    """Tell websites this is Firefox. A name of our own breaks some of them, and makes everyone who uses it easy to pick out."""
+    line = 'imply_option("MOZ_APP_VENDOR", "Mozilla")\n'
+    edit("browser/moz.configure", line, line + 'imply_option("MOZ_APP_UA_NAME", "Firefox")\n')
+
 
 def settings():
     prefs = SRC / "browser/app/profile/firefox.js"
@@ -322,5 +357,6 @@ def settings():
 branding()
 theme()
 sidebar()
+web_name()
 settings()
 print(f"{NAME} is ready to build")

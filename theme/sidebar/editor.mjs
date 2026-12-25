@@ -73,7 +73,8 @@ export function scan(text) {
     hide(0, m[0].length);
   }
   each(/^([ \t]*)(```+|~~~+)([^\n]*)\n(?:([\s\S]*?)\n)??[ \t]*\2[ \t]*(?=\n|$)/gm, (x, from, to) => {
-    items.push({ type: "fence", from, to });
+    const sql = /^[ \t]*sql[ \t]+live\b/i.test(x[3]) && !x[1] ? (x[4] ?? "") : null;
+    items.push({ type: "fence", from, to, ...(sql == null ? {} : { live: true, sql }) });
     hide(from, to);
   });
   each(/(?<![\\$])\$\$(?!\$)((?:\\[\s\S]|[^$\\])+?)\$\$/g, (x, from, to) => {
@@ -451,6 +452,21 @@ function build(state, items, focus, field, host) {
         lines(i.from, i.to, "kd-propline");
         break;
       case "fence":
+        if (i.live && !inside(i)) {
+          out.push(Decoration.replace({ widget: new Drawn(`l${i.sql}`, view => {
+            const e = h("div", { class: "page kd-live", title: "Click to change what it shows", data: { sql: i.sql } });
+            e.addEventListener("mousedown", ev => {
+              if (!ev.target.closest("a, input")) {
+                ev.preventDefault();
+                const at = view.state.doc.lineAt(view.posAtDOM(e));
+                view.dispatch({ selection: { anchor: Math.min(at.to + 1, view.state.doc.length) } });
+                view.focus();
+              }
+            });
+            return host.live(e);
+          }, { inert: true, tall: host.liveHeight(i.sql) }), block: true }).range(i.from, i.to));
+          break;
+        }
         lines(i.from, i.to, l => `kd-codeline${l.from <= i.from ? " first" : ""}${l.to >= i.to ? " last" : ""}`);
         break;
       case "code":
@@ -827,13 +843,20 @@ const dollars = EditorView.inputHandler.of((view, from, to, text) => {
 
 const inkLine = (state, line) => /^\s*!\[\[[^\]\n]+\.ink\.svg(\|[^\]\n]*)?\]\]\s*$/i.test(line.text) && state.field(live, false)?.items.some(i => i.ink && i.lineFrom == line.from);
 
-/** Words typed at the edge of a drawing go on a line of their own. */
+/** A live table right before or after this spot. */
+const liveAt = (state, pos) => state.field(live, false)?.items.find(i => i.live && (i.from == pos || i.to == pos));
+
+/** Words typed at the edge of a drawing or live table go on a line of their own. */
 const besideInk = EditorView.inputHandler.of((view, from, to, text) => {
   const line = view.state.doc.lineAt(from);
-  if (from != to || (from != line.from && from != line.to) || !inkLine(view.state, line)) {
+  if (from != to || (from != line.from && from != line.to)) {
     return false;
   }
-  const before = from == line.from;
+  const block = liveAt(view.state, from);
+  if (!block && !inkLine(view.state, line)) {
+    return false;
+  }
+  const before = block ? from == block.from : from == line.from;
   view.dispatch({ changes: { from, insert: before ? `${text}\n` : `\n${text}` }, selection: { anchor: from + text.length + (before ? 0 : 1) }, userEvent: "input.type", scrollIntoView: true });
   return true;
 });
@@ -844,6 +867,11 @@ function eraseInk(view) {
   const line = view.state.doc.lineAt(from);
   if (from != to) {
     return false;
+  }
+  const block = liveAt(view.state, from);
+  if (block?.to == from) {
+    view.dispatch({ selection: { anchor: from - line.length } }); // open it up instead of breaking it
+    return true;
   }
   if (from == line.to && from > line.from && inkLine(view.state, line)) {
     view.dispatch({ changes: { from: line.from, to: Math.min(line.to + 1, view.state.doc.length) }, userEvent: "delete" });
@@ -867,7 +895,8 @@ export class LiveEditor {
   #ro = new Compartment();
   #spell = new Compartment();
 
-  constructor(host, { spellcheck = false, source = false } = {}) {
+  constructor(host, { spellcheck = false, source = false, hint = "Write here. $ for math, [[ to link a note, - [ ] for a task." } = {}) {
+    this.hint = hint;
     this.host = host;
     this.spellcheck = spellcheck;
     this.source = source;
@@ -903,7 +932,7 @@ export class LiveEditor {
         search({ top: true }),
         dollars,
         besideInk,
-        placeholder("Write here. $ for math, [[ to link a note, - [ ] for a task."),
+        placeholder(this.hint),
         EditorView.lineWrapping,
         EditorState.tabSize.of(4),
         EditorView.focusChangeEffect.of((_s, on) => setFocus.of(on)),

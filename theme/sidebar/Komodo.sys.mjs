@@ -17,9 +17,12 @@ const LOGOS = ["smoke", "teal", "amber"];
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
+  ShortcutUtils: "resource://gre/modules/ShortcutUtils.sys.mjs",
   CustomizableUI: "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
   KomodoReminders: `${BASE}KomodoReminders.sys.mjs`,
+  KomodoSites: `${BASE}KomodoSites.sys.mjs`,
   KomodoVault: `${BASE}KomodoVault.sys.mjs`,
+  pageKey: `${BASE}KomodoSites.sys.mjs`,
   stamp: `${BASE}KomodoVault.sys.mjs`,
 });
 ChromeUtils.defineLazyGetter(lazy, "l10n", () => new Localization(["browser/sidebar.ftl"], true));
@@ -68,10 +71,19 @@ export const Komodo = {
         node.classList.add("badged-button");
         this._badge(node);
       },
-      onCommand: event => this.toggle(event.target.ownerGlobal),
+      onCommand: event => this.toggle(event.target.documentGlobal),
+    });
+
+    // Nothing of this runs on a page until it has marks or the pen comes out.
+    ChromeUtils.registerWindowActor("KomodoMarks", {
+      parent: { esModuleURI: `${BASE}KomodoMarksParent.sys.mjs` },
+      child: { esModuleURI: `${BASE}KomodoMarksChild.sys.mjs` },
+      matches: ["https://*/*", "http://*/*", "file:///*"],
+      messageManagerGroups: ["browsers"],
     });
 
     Services.obs.addObserver(win => this._window(win), "browser-delayed-startup-finished");
+    Services.obs.addObserver(win => this.show(win, { view: "page", write: true }), "komodo-page-note");
     Services.obs.addObserver(() => {
       for (const win of Services.wm.getEnumerator("navigator:browser")) {
         this._badge(win.document.getElementById("komodo-button"));
@@ -82,6 +94,15 @@ export const Komodo = {
 
   /** Runs once the first window is up and idle. */
   idle() {
+    // The same page in another tab, or marks taken off in the sidebar.
+    lazy.KomodoSites.listen(e => {
+      for (const win of e.marks ? Services.wm.getEnumerator("navigator:browser") : []) {
+        for (const browser of win.browsingContext.usePrivateBrowsing ? [] : win.gBrowser?.browsers ?? []) {
+          const actor = browser.browsingContext && lazy.pageKey(browser.currentURI) == e.key && this.actor(browser);
+          actor && actor != e.source && actor.load();
+        }
+      }
+    });
     lazy.KomodoReminders.start(() => this.show(this._topWindow(), { view: "reminders" }));
     this.applyLogo(false);
   },
@@ -115,15 +136,18 @@ export const Komodo = {
     const keys = make("keyset", { id: "komodo-keyset" });
     const key = make("key", { id: "key_komodo", keycode: "VK_F8" });
     key.addEventListener("command", () => this.toggle(win));
-    keys.append(key);
-    doc.documentElement.append(keys);
+    const pen = make("key", { id: "key_komodoPen", key: "P", modifiers: "alt" });
+    pen.addEventListener("command", () => this.pen(win));
+    keys.append(key, pen);
+    doc.body.append(keys); // where Firefox looks for keys that were changed in Settings
 
     const menu = doc.getElementById("contentAreaContextMenu");
     const line = make("menuseparator", { id: "context-komodo-separator" });
     const clip = make("menuitem", { id: "context-komodo-clip", label: "Save to Notes" });
+    const draw = make("menuitem", { id: "context-komodo-pen", label: "Mark Up This Page" });
     const remind = make("menuitem", { id: "context-komodo-remind", label: "Remind Me About This Page…" });
     menu.insertBefore(line, doc.getElementById("inspect-separator"));
-    line.after(clip, remind);
+    line.after(clip, draw, remind);
     menu.addEventListener("popupshowing", event => {
       if (event.target != menu) {
         return;
@@ -132,11 +156,13 @@ export const Komodo = {
       const uri = win.gBrowser.currentURI;
       const show = !!cm && !cm.onEditable && (uri.schemeIs("http") || uri.schemeIs("https"));
       line.hidden = clip.hidden = remind.hidden = !show;
+      draw.hidden = !show || !this._markable(win);
       if (show) {
         clip.label = cm.isContentSelected || cm.isTextSelected ? "Save Selection to Notes" : cm.onLink ? "Save Link to Notes" : "Save Page to Notes";
       }
     });
     clip.addEventListener("command", () => this._clip(win));
+    draw.addEventListener("command", () => this.pen(win, true));
     remind.addEventListener("command", () =>
       this.show(win, {
         view: "reminders",
@@ -145,6 +171,100 @@ export const Komodo = {
     );
     if (this.logo != "smoke") {
       this._windowIcon(win);
+    }
+    if (!win.browsingContext.usePrivateBrowsing) {
+      win.gBrowser.addTabsProgressListener({
+        onLocationChange: (browser, progress, _request, uri) => progress.isTopLevel && this._arrived(browser, uri),
+      });
+      win.gBrowser.browsers.forEach(b => b.browsingContext && this._arrived(b, b.currentURI));
+    }
+  },
+
+  // ---- Marks on web pages ----
+
+  actor(browser) {
+    const page = browser.browsingContext?.currentWindowGlobal;
+    try {
+      return page && !page.isInitialDocument ? page.getActor("KomodoMarks") : null;
+    } catch {
+      return null; // not a page this works on
+    }
+  },
+
+  /** Goes to a page, to a certain mark on it if there is one. where: "tab" or "current". */
+  visit(win, key, mark, where) {
+    const open = win.gBrowser.browsers.find(b => b.browsingContext && lazy.pageKey(b.currentURI) == key);
+    if (open) {
+      win.gBrowser.selectedTab = win.gBrowser.getTabForBrowser(open);
+      mark === null || this.actor(open)?.find(mark);
+      return;
+    }
+    this._wanted = { key, mark };
+    win.openWebLinkIn(key, where, {});
+  },
+
+  /** The whole page with its marks, as a PNG. */
+  async picture(browser) {
+    const page = browser.browsingContext.currentWindowGlobal;
+    const { width, height } = await this.actor(browser).size();
+    const scale = Math.min(2, Math.max(1, browser.documentGlobal.devicePixelRatio), 30000 / height);
+    const canvas = new OffscreenCanvas(Math.floor(width * scale), Math.floor(height * scale));
+    const ctx = canvas.getContext("2d");
+    for (let y = 0; y < height; y += 2000) {
+      const part = await page.drawSnapshot(new DOMRect(0, y, width, Math.min(2000, height - y)), scale, "white");
+      ctx.drawImage(part, 0, Math.round(y * scale));
+      part.close();
+    }
+    return canvas.convertToBlob({ type: "image/png" });
+  },
+
+  /** A tab went somewhere. Pages with marks get them back. */
+  async _arrived(browser, uri) {
+    Services.obs.notifyObservers(null, "komodo-page");
+    const key = lazy.pageKey(uri);
+    if (!key) {
+      return;
+    }
+    await lazy.KomodoSites.start();
+    const known = browser.browsingContext?.currentWindowGlobal?.getExistingActor("KomodoMarks");
+    if ((lazy.KomodoSites.has(key) || known) && lazy.pageKey(browser.currentURI) == key) {
+      const wanted = this._wanted?.key == key ? this._wanted.mark : null;
+      this._wanted = null;
+      this.actor(browser)?.load(wanted === null ? {} : { find: wanted });
+    }
+  },
+
+  _markable(win) {
+    const browser = win.gBrowser.selectedBrowser;
+    return !win.browsingContext.usePrivateBrowsing && !!lazy.pageKey(browser.currentURI) && browser.documentContentType != "application/pdf" && !!this.actor(browser);
+  },
+
+  /** The pen's key as people write it: Alt+P unless it was changed. */
+  get penKey() {
+    const key = this._topWindow()?.document.getElementById("key_komodoPen");
+    return (key && lazy.ShortcutUtils.prettifyShortcut(key)) || "";
+  },
+
+  /** Is this keypress the pen's? For notes, which hear it first. */
+  isPenKey(e) {
+    const key = this._topWindow()?.document.getElementById("key_komodoPen");
+    if (!key || (!key.getAttribute("key") && !key.getAttribute("keycode"))) {
+      return false;
+    }
+    const mods = (key.getAttribute("modifiers") ?? "").split(",");
+    const code = key.getAttribute("keycode");
+    return e.altKey == mods.includes("alt") && e.ctrlKey == mods.includes("accel") && e.shiftKey == mods.includes("shift") &&
+      (code ? e.keyCode == e[`DOM_${code}`] : e.key.toUpperCase() == key.getAttribute("key").toUpperCase());
+  },
+
+  /** Alt+P, wherever you are. */
+  pen(win, on = null) {
+    const browser = win.gBrowser.selectedBrowser;
+    if (this._markable(win)) {
+      browser.focus();
+      this.actor(browser).pen(on);
+    } else {
+      this._hint(win, win.browsingContext.usePrivateBrowsing ? "komodo-pen-private" : browser.documentContentType == "application/pdf" ? "komodo-pen-pdf" : "komodo-pen-nowhere");
     }
   },
 

@@ -4,6 +4,8 @@
 
 /** Small shared pieces: elements, icons, menus, dialogs and toasts. */
 
+const { ICONS } = ChromeUtils.importESModule("chrome://browser/content/komodo/icons.sys.mjs");
+
 export function h(tag, props = {}, ...children) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(props ?? {})) {
@@ -25,33 +27,6 @@ export function h(tag, props = {}, ...children) {
   e.append(...children.flat(3).filter(c => c != null && c !== false));
   return e;
 }
-
-const ICONS = {
-  notes: "M5 3h7l3 3v11H5z M12 3v3h3 M7.5 9.5h5 M7.5 12.5h5",
-  tables: "M3 4h14v12H3z M3 8h14 M3 12h14 M8 4v12",
-  reminders: "M5 14V9a5 5 0 0 1 10 0v5l1.2 1.5H3.8z M8.5 17.5h3",
-  plus: "M10 4v12 M4 10h12",
-  back: "M12.5 4.5 7 10l5.5 5.5",
-  more: "M4.5 10h.01 M10 10h.01 M15.5 10h.01",
-  today: "M3.5 5h13v11.5h-13z M3.5 8.5h13 M7 3v3 M13 3v3 M8 12.5l1.5 1.5 3-3",
-  search: "M9 4a5 5 0 1 0 0 10A5 5 0 0 0 9 4z M12.8 12.8 16.5 16.5",
-  expand: "M11.5 3.5h5v5 M16.5 3.5 11 9 M8.5 16.5h-5v-5 M3.5 16.5 9 11",
-  read: "M2.5 10s2.8-5 7.5-5 7.5 5 7.5 5-2.8 5-7.5 5-7.5-5-7.5-5z M10 8a2 2 0 1 0 0 4 2 2 0 0 0 0-4z",
-  edit: "M4 16l.8-3.2L13.5 4 16 6.5 7.2 15.2z",
-  folder: "M3 5.5h5l1.5 2H17v8H3z",
-  chevron: "M7.5 5.5 12 10l-4.5 4.5",
-  link: "M8.5 11.5a3 3 0 0 0 4.3 0l2.4-2.4a3 3 0 0 0-4.3-4.3l-1 1 M11.5 8.5a3 3 0 0 0-4.3 0l-2.4 2.4a3 3 0 0 0 4.3 4.3l1-1",
-  repeat: "M4 9a5 5 0 0 1 5-4h5 M12 2.5 14.5 5 12 7.5 M16 11a5 5 0 0 1-5 4H6 M8 12.5 5.5 15 8 17.5",
-  clock: "M10 3.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13z M10 6.5V10l2.5 1.5",
-  sql: "M4 6l4 4-4 4 M10 14.5h6",
-  math: "M14.5 5.5v-1.5H5l5 6-5 6h9.5v-1.5",
-  pen: "M3 14.5c1.5-5 4-9.5 6-8.8s-2.7 7.2-.7 7.8S12 8.5 13.7 9s-.7 4.3 3.3 3.5",
-  marker: "M5 13.5 12.5 4.5l3 2.5L8 16H5z M3 17.5h9",
-  eraser: "M7.5 15.5 3.5 11.5 11 4l5.5 5.5-6 6z M7 8l5.5 5.5 M7.5 15.5H16",
-  undo: "M7 4 3.5 7.5 7 11 M3.5 7.5H12a4 4 0 0 1 0 8H8",
-  done: "M4.5 10.5 8.5 14.5 15.5 6",
-  close: "M5.5 5.5l9 9 M14.5 5.5l-9 9",
-};
 
 export function icon(name) {
   const NS = "http://www.w3.org/2000/svg";

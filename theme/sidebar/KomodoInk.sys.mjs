@@ -20,6 +20,7 @@ export const COLORS = [
   { name: "Blue", light: "#2259bd", dark: "#7db2ff" },
   { name: "Yellow", light: "#c79400", dark: "#ffd94a" },
 ];
+export const SIZES = { pen: [1.6, 2.6, 4.6], hi: [10, 16, 26] };
 
 let serial = 0;
 export const newId = () => ++serial;
@@ -127,18 +128,23 @@ export function fromSVG(text) {
  * Marks on things: [{kind, key, n, was?, stale?, w, h, strokes}]
  * and on words: [{kind: "text", mode, col?, parts, strokes}], see below.
  */
-export const toJSON = marks =>
-  `${JSON.stringify({ v: 1, about: "Ink drawn over the words, equations, pictures and tables in the note next to this file", marks: marks.map(m => ({ ...m, ...(m.parts ? { parts: m.parts.map(p => ({ ...p, boxes: p.boxes.map(b => b.map(r1)) })) } : {}), strokes: m.strokes.map(plain) })) })}\n`;
+export const packMarks = marks => marks.map(m => ({ ...m, ...(m.parts ? { parts: m.parts.map(p => ({ ...p, boxes: p.boxes.map(b => b.map(r1)) })) } : {}), strokes: m.strokes.map(plain) }));
 
-export function fromJSON(text) {
-  const { marks } = JSON.parse(text);
+export const toJSON = marks =>
+  `${JSON.stringify({ v: 1, about: "Ink drawn over the words, equations, pictures and tables in the note next to this file", marks: packMarks(marks) })}\n`;
+
+export const fromJSON = text => cleanMarks(JSON.parse(text).marks);
+
+/** Takes marks from a file or a web page's process, dropping anything that isn't one. */
+export function cleanMarks(marks) {
   const all = Array.isArray(marks) ? marks : [];
-  const words = all.filter(m => m?.kind == "text" && MODES.includes(m.mode) && Array.isArray(m.parts) && m.parts.length == (m.mode == "link" ? 2 : 1) &&
+  const words = all.filter(m => m?.kind == "text" && MODES.includes(m.mode) && Array.isArray(m.parts) && m.parts.length == ({ link: 2, page: 0 }[m.mode] ?? 1) &&
     m.parts.every(p => typeof p.key == "string" && Array.isArray(p.boxes) && p.boxes.length && p.boxes.every(b => Array.isArray(b) && b.length == 6 && b.every(Number.isFinite))))
     .map(m => ({
       kind: "text",
       mode: m.mode,
       col: Number(m.col) || 0,
+      ...(m.right ? { right: true } : {}),
       parts: m.parts.map(p => ({ key: p.key, pre: String(p.pre ?? ""), post: String(p.post ?? ""), at: Number(p.at) || 0, boxes: p.boxes })),
       strokes: cleanStrokes(m.strokes),
     }));
@@ -266,7 +272,8 @@ export function match(anchors, marks, known = null, loose = false) {
 // part: {key, pre, post, at, boxes}: the text, what's around it, and for each
 // word [offset in key (-1: deleted), length, x, middle, width, height].
 
-const MODES = ["words", "block", "link", "pin", "side"];
+// "page" is for web pages: nothing to hold on to, so it stays at its height.
+const MODES = ["words", "block", "link", "pin", "side", "page"];
 const AROUND = 32;
 
 /**
@@ -284,6 +291,9 @@ export function tokens(text, items) {
       case "picture":
         out.push({ from: i.from, to: i.to, thing: i.ink ? "ink" : i.type, norm: i.type == "math" ? `$${i.tex.trim()}` : i.type == "table" ? "|" : `!${i.target}` });
         hide(i.from, i.to);
+        break;
+      case "fence":
+        i.live && hide(i.from, i.to);
         break;
       case "props":
       case "comment":
@@ -443,6 +453,9 @@ const span = (v, a0, a1, b0, b1) => (v <= a0 ? v + b0 - a0 : v >= a1 ? v + b1 - 
  * Returns {dx, dy} when the whole thing just moved, else {bend(stroke) -> strokes}.
  */
 export function settle(mark, now, col) {
+  if (mark.mode == "page") {
+    return { dx: col - mark.col, dy: 0 };
+  }
   const was = mark.parts.map(p => p.boxes.map(boxOf));
   const dead = mark.parts[0].boxes.map(b => b[0] < 0);
   const cur = now[0];
@@ -516,4 +529,56 @@ export function settle(mark, now, col) {
     }
     return runs;
   } };
+}
+
+/**
+ * What a stroke says about the words near it: {mode, parts: [[word, ...], ...]},
+ * or null when it isn't about words.
+ */
+export function meaning(s, b, words) {
+  const { p } = s;
+  const [w, h] = [b.x1 - b.x0, b.y1 - b.y0];
+  const reach = Math.hypot(p.at(-2) - p[0], p.at(-1) - p[1]);
+  const loop = reach < (w + h) * 0.35;
+  const cut = (a0, a1, b0, b1) => Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
+  const text = words.filter(o => !o.thing || o.thing == "math");
+  if (s.t == "hi") {
+    const hit = text.filter(o => {
+      for (let i = 0; i < p.length; i += 2) {
+        if (p[i] >= o.x - 1 && p[i] <= o.x + o.w + 1 && Math.abs(p[i + 1] - o.y) < o.h / 2 + 2) {
+          return true;
+        }
+      }
+      return false;
+    });
+    return hit.length ? shape(hit) : null;
+  }
+  // Under or through the words of one row.
+  if (w >= 16 && h <= 16 && h <= Math.max(11, w * 0.08) && !(loop && h > 11)) {
+    const y = (b.y0 + b.y1) / 2;
+    const row = text.filter(o => y >= o.y - o.h / 2 && y <= o.y + o.h / 2 + 7 && (cut(b.x0, b.x1, o.x, o.x + o.w) > o.w * 0.35 || cut(b.x0, b.x1, o.x, o.x + o.w) > w * 0.35));
+    const rows = rowsOf(row);
+    const best = row.filter((_, i) => rows[i] == rows[0]);
+    if (best.length) {
+      return { mode: "words", parts: [best] };
+    }
+  }
+  // An arrow or a line from one place to another.
+  // It may start from a circle around the word instead of the word itself.
+  const gap = (o, x, y) => Math.hypot(Math.max(o.x - x, x - o.x - o.w, 0), Math.max(Math.abs(y - o.y) - o.h / 2, 0));
+  const end = (x, y) => words.filter(o => gap(o, x, y) < 15).sort((m, n) => gap(m, x, y) - gap(n, x, y) || Math.abs(x - m.x - m.w / 2) - Math.abs(x - n.x - n.w / 2))[0];
+  const [a, z] = [end(p[0], p[1]), end(p.at(-2), p.at(-1))];
+  // Around, or scratched out: it covers whole words.
+  const over = words.filter(o => cut(b.x0, b.x1, o.x, o.x + o.w) > o.w * 0.6 && o.y > b.y0 && o.y < b.y1 && h > o.h * 0.55);
+  if (a && z && a != z && reach > 45 && !loop && (Math.abs(a.y - z.y) > Math.max(a.h, z.h) * 0.6 || h > 26)) {
+    return { mode: "link", parts: [[a], [z]] };
+  }
+  if (over.length && (loop || rowsOf(over).every(n => !n))) {
+    return shape(over);
+  }
+  return null;
+}
+
+function shape(words) {
+  return { mode: rowsOf(words).some(Boolean) ? "block" : "words", parts: [words] };
 }

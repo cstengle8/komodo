@@ -3,9 +3,14 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 const { KomodoVault: Vault, safeName, stamp } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoVault.sys.mjs");
+const { KomodoSites: Sites } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoSites.sys.mjs");
+const { Komodo } = ChromeUtils.importESModule("chrome://browser/content/komodo/Komodo.sys.mjs");
 import { ask, button, debounce, fail, h, icon, menu, openLink, pickFile, plain, toast } from "./ui.mjs";
 import { render } from "./markdown.mjs";
 import { Pen } from "./ink.mjs";
+import { height, live, starters } from "./live.mjs";
+const { KomodoReminders, when } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoReminders.sys.mjs");
+const { KomodoTables } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoTables.sys.mjs");
 
 const pref = "komodo.notes.open";
 const dirOf = rel => rel.slice(0, Math.max(0, rel.lastIndexOf("/")));
@@ -56,11 +61,12 @@ export class NotesView {
       { label: "In the text  (Ctrl+M)", run: () => this.ed.equation(false) },
       { label: "On its own line  (Ctrl+Shift+M)", run: () => this.ed.equation(true) },
     ]), { class: "ib sum" });
-    this.penButton = button("pen", "Draw (Alt+P)", () => this.pen.toggle(), { "aria-pressed": "false" });
+    this.penButton = button("pen", `Draw (${Komodo.penKey})`, () => this.pen.toggle(), { "aria-pressed": "false" });
     this.page = h("article", { class: "page", onclick: e => this.click(e), onauxclick: e => this.click(e),
       onkeydown: e => e.key == "Enter" && e.target.localName == "a" && this.click(e),
       ondblclick: e => !e.target.closest("a, input, pre") && this.readable && this.setEditing(true, true) });
     this.refs = h("details", { class: "refs", onclick: e => this.click(e) });
+    this.about = h("div", { class: "about" }); // reminders about this note
     this.scroll = h("div", { class: "scroll", tabindex: "-1" }, this.page);
     this.body = h("div", { class: "body" }, this.scroll);
     this.main = h("section", { class: "main" },
@@ -71,13 +77,14 @@ export class NotesView {
         this.sum,
         this.flip,
         button("more", "More", e => this.noteMenu(e.currentTarget))),
-      this.body, this.refs);
+      this.body, this.about, this.refs);
     this.pen = new Pen(this);
     this.empty = h("section", { class: "main blank" }, h("p", {}, "Pick a note, or press Ctrl+N for a new one."));
     this.el = h("div", { class: "split notes" }, this.side, this.empty);
     addEventListener("keydown", e => this.el.isConnected && !document.querySelector("dialog[open]") && this.shortcut(e));
 
     Vault.listen(e => this.heard(e));
+    KomodoTables.listen(w => (w == "reminders" || w == "all") && this.rel && this.backlinks(this.rel));
     addEventListener("focus", () => this.el.isConnected && Vault.scan().catch(fail));
     addEventListener("pagehide", () => Vault.flush());
     this.ready = Vault.scan().then(() => {
@@ -102,10 +109,14 @@ export class NotesView {
     }
   }
 
-  async go({ note }) {
+  async go({ note, tag, make }) {
     await this.ready;
     if (note) {
       this.open(note);
+    } else if (tag) {
+      this.follow({ tag });
+    } else if (make) {
+      this.create(make);
     }
   }
 
@@ -145,13 +156,16 @@ export class NotesView {
         out.push(h("p", { class: "hint" }, "No tags yet. Write #anything in a note to make one."));
       }
     } else if (q) {
-      const hits = await Vault.search(q);
+      const [hits, pages] = await Promise.all([Vault.search(q), Sites.search(q).catch(() => [])]);
       this.first = hits[0]?.rel ?? null;
       for (const f of hits) {
         out.push(this.row(f.title, f.snippet || f.dir, () => this.open(f.rel), null, f.rel));
       }
       if (!q.startsWith("#") && !hits.some(f => f.title.toLowerCase() == q.toLowerCase())) {
         out.push(h("button", { type: "button", class: "item make", onclick: () => this.create(q) }, h("span", { class: "name" }, `Make a note called “${q}”`)));
+      }
+      if (pages.length) {
+        out.push(h("div", { class: "group" }, "Web pages"), ...pages.map(({ page, snippet }) => this.row(page.title, snippet || page.site, () => window.komodo.go({ view: "page", key: page.key }))));
       }
     } else {
       out.push(...this.tree());
@@ -341,6 +355,8 @@ export class NotesView {
         changed: text => Vault.edit(this.rel, text, this.id),
         paste: e => this.paste(e),
         menu: e => this.editMenu(e),
+        live: e => live(e, () => this.ed.resized()),
+        liveHeight: height,
         drawn: u => this.pen.drawn(u),
         pen: () => this.pen.start(),
         inkHeight: t => this.pen.height(t),
@@ -357,6 +373,7 @@ export class NotesView {
   host(at) {
     return {
       exists: t => !!Vault.resolve(t, at()),
+      live: e => live(e, () => this.pen.dress()),
       ink: t => /\.ink\.svg$/i.test(t) && !!Vault.inkRel(t, at()),
       picture: t => {
         const r = Vault.resolve(t, at());
@@ -419,9 +436,16 @@ export class NotesView {
 
   async backlinks(rel) {
     const list = await Vault.backlinks(rel);
+    let due = [];
+    if (await KomodoTables.exists()) {
+      const mine = new Set([titleOf(rel), rel.replace(/\.md$/i, "")].map(n => `[[${n}]]`));
+      due = (await KomodoReminders.list().catch(() => [])).filter(r => !r.done_at && mine.has(r.link));
+    }
     if (rel != this.rel) {
       return;
     }
+    this.about.replaceChildren(...due.slice(0, 5).map(r =>
+      h("button", { type: "button", onclick: () => window.komodo.go({ view: "reminders" }) }, icon("reminders"), h("b", {}, r.title), r.due && h("span", {}, when(r.due)))));
     this.refs.replaceChildren(...(list.length
       ? [h("summary", {}, list.length == 1 ? "1 note links here" : `${list.length} notes link here`),
          ...list.slice(0, 100).map(b => h("a", { class: "ref", role: "link", tabindex: "0", data: { rel: b.rel } }, h("b", {}, b.title), h("span", {}, b.snippet)))]
@@ -519,15 +543,29 @@ export class NotesView {
       has && { label: "Copy", run: () => { this.ed.focus(); document.execCommand("copy"); } },
       { label: "Paste", run: async () => this.ed.insert(await navigator.clipboard.readText()) },
       null,
-      { label: "Draw  (Alt+P)", run: () => this.pen.start() },
+      { label: `Draw  (${Komodo.penKey})`, run: () => this.pen.start() },
       { label: "Equation", run: () => this.ed.equation(false) },
       { label: "Equation on its own line", run: () => this.ed.equation(true) },
+      { label: "Live table…", run: () => this.liveMenu({ x: e.clientX, y: e.clientY }) },
     ].filter(x => x !== false), { x: e.clientX, y: e.clientY });
     return true;
   }
 
+  /** Puts a live table on its own lines, with the cursor after it. */
+  liveMenu(at) {
+    menu(null, starters(text => {
+      const { view } = this.ed;
+      const line = view.state.doc.lineAt(view.state.selection.main.head);
+      const empty = !line.text.trim();
+      const from = empty ? line.from : line.to;
+      const insert = `${empty ? "" : "\n\n"}${text}\n`;
+      view.dispatch({ changes: { from, to: line.to, insert }, selection: { anchor: from + insert.length }, userEvent: "input", scrollIntoView: true });
+      view.focus();
+    }), at);
+  }
+
   shortcut(e) {
-    if (e.altKey && !e.ctrlKey && !e.shiftKey && e.key.toLowerCase() == "p" && this.rel) {
+    if (this.rel && Komodo.isPenKey(e)) {
       e.preventDefault();
       e.stopPropagation();
       this.pen.toggle();
@@ -628,6 +666,10 @@ export class NotesView {
 
   noteMenu(anchor, rel = this.rel, at = null) {
     menu(anchor, [
+      ...(rel == this.rel && this.editing && anchor ? [{ label: "Insert live table…", run: () => {
+        const r = anchor.getBoundingClientRect();
+        this.liveMenu({ x: r.right - 200, y: r.bottom });
+      } }, null] : []),
       { label: "Rename…", run: async () => {
         const r = await ask({ title: "Rename note", fields: [{ name: "name", label: "Name", value: titleOf(rel) }], ok: "Rename" });
         r && safeName(r.name) && this.move(rel, safeName(r.name), dirOf(rel));
@@ -642,6 +684,8 @@ export class NotesView {
         }
       } },
       { label: "Copy link", run: () => { navigator.clipboard.writeText(`[[${titleOf(rel)}]]`); toast("Copied"); } },
+      { label: "Remind me about this…", run: () => window.komodo.go({ view: "reminders", remind: { title: titleOf(rel), link: `[[${Vault.nameFor(rel)}]]` } }) },
+      { label: "Show in graph", run: () => window.komodo.go({ view: "graph", around: rel }) },
       { label: "Show file", run: async () => (await IOUtils.getFile(Vault.path(rel))).reveal() },
       null,
       { label: "Delete", danger: true, run: () => this.remove(rel) },

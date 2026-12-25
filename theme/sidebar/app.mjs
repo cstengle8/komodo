@@ -6,8 +6,11 @@ import { button, closeMenu, h, icon, topWindow } from "./ui.mjs";
 import { NotesView } from "./notes.mjs";
 import { TablesView } from "./tables.mjs";
 import { RemindersView } from "./reminders.mjs";
+import { GraphView } from "./graph.mjs";
+import { PageView } from "./page.mjs";
+import { ProjectsView } from "./projects.mjs";
 
-const VIEWS = { notes: ["Notes", NotesView], tables: ["Tables", TablesView], reminders: ["Reminders", RemindersView] };
+const VIEWS = { notes: ["Notes", NotesView], page: ["Page", PageView], tables: ["Tables", TablesView], reminders: ["Reminders", RemindersView], projects: ["Projects", ProjectsView], graph: ["Graph", GraphView] };
 const inTab = location.href.startsWith("about:");
 const stage = document.getElementById("stage");
 const made = {};
@@ -25,6 +28,7 @@ function show(name) {
   Services.prefs.setStringPref("komodo.sidebar.view", name);
   made[name] ??= new VIEWS[name][1]();
   stage.replaceChildren(made[name].el);
+  Object.entries(made).forEach(([k, v]) => k != name && v.hidden?.());
   for (const [k, t] of Object.entries(tabs)) {
     t.setAttribute("aria-selected", String(k == name));
   }
@@ -35,13 +39,13 @@ function show(name) {
 
 const nav = document.getElementById("views");
 for (const [name, [label]] of Object.entries(VIEWS)) {
-  tabs[name] = h("button", { type: "button", role: "tab", onclick: () => show(name) }, icon(name), h("span", {}, label));
+  tabs[name] = h("button", { type: "button", role: "tab", title: label, onclick: () => show(name) }, icon(name), h("span", {}, label));
   nav.append(tabs[name]);
 }
 nav.addEventListener("keydown", e => {
   if (e.key == "ArrowLeft" || e.key == "ArrowRight") {
     const names = Object.keys(VIEWS);
-    const next = names[(names.indexOf(current) + (e.key == "ArrowRight" ? 1 : 2)) % 3];
+    const next = names[(names.indexOf(current) + (e.key == "ArrowRight" ? 1 : names.length - 1)) % names.length];
     show(next);
     tabs[next].focus();
   }
@@ -79,7 +83,7 @@ function favicon() {
 favicon();
 
 window.komodo = {
-  /** request: {view, remind: {title, link}, note} */
+  /** request: {view, remind: {title, link}, note, tag, make, table, around, key, write, project} */
   go(request) {
     if (!request) {
       made[current]?.shown?.();
@@ -90,6 +94,7 @@ window.komodo = {
   },
   show,
   views: made,
+  msproject: () => import("./msproject.mjs"),
 };
 
 show(Services.prefs.getStringPref("komodo.sidebar.view", "notes"));

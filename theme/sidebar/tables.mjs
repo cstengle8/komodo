@@ -4,6 +4,9 @@
 
 const { KomodoTables: DB, parseCSV, quote, toCSV } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoTables.sys.mjs");
 const { parseReminder } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoReminders.sys.mjs");
+import { cell, lead } from "./live.mjs";
+const { OURS } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoIndex.sys.mjs");
+const { KomodoVault: Vault } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoVault.sys.mjs");
 import { ask, button, debounce, fail, h, icon, menu, pickFile, plain, toast } from "./ui.mjs";
 
 const PAGE = 200;
@@ -74,7 +77,11 @@ export class TablesView {
   }
 
   shown() {
-    this.list();
+    Vault.scan().catch(() => {}).then(() => this.list());
+  }
+
+  go({ table }) {
+    table && this.open(table);
   }
 
   swap(to) {
@@ -115,6 +122,13 @@ export class TablesView {
         h("button", { type: "button", class: "item", onclick: () => { this.openSQL(sql); this.run(); },
           oncontextmenu: e => { e.preventDefault(); menu(null, [{ label: "Delete", danger: true, run: () => DB.deleteQuery(name).then(() => toast("Query deleted", { label: "Undo", run: () => DB.saveQuery(name, sql).catch(fail) })).catch(fail) }], { x: e.clientX, y: e.clientY }); } },
           icon("sql"), h("span", { class: "name" }, name))));
+    }
+    if (Vault.notes().length) {
+      const taken = new Set(all.map(t => t.name.toLowerCase()));
+      const help = { todo: "Open tasks and reminders", notes: "Every note", note_tags: "Tags", note_links: "Links between notes", note_tasks: "Checkboxes", note_props: "Properties at the top of notes", pages: "Websites you've marked", projects: "Projects", project_tasks: "Tasks in projects" };
+      out.push(h("div", { class: "group" }, "From your notes"), ...["todo", ...OURS.filter(n => n != "todo")].filter(n => !taken.has(n)).map(n =>
+        h("button", { type: "button", class: "item", title: help[n], onclick: () => { this.openSQL(`SELECT * FROM ${n}${n == "todo" ? "\nORDER BY due IS NULL, due" : ""}`); this.run(); } },
+          icon("notes"), h("span", { class: "name" }, n), h("span", { class: "count" }, help[n]))));
     }
     this.items.replaceChildren(...out);
     this.mark();
@@ -842,7 +856,13 @@ export class TablesView {
       oninput: debounce(() => Services.prefs.setStringPref("komodo.sql.last", this.code.value.slice(0, 4000)), 500) });
     this.code.value = Services.prefs.getStringPref("komodo.sql.last", "");
     this.go_ = h("button", { type: "button", class: "solid", title: "Run (Ctrl+Enter)", onclick: () => (this.running ? DB.stop() : this.run()) }, "Run");
-    this.out = h("div", { class: "wrap" });
+    this.out = h("div", { class: "wrap", onclick: e => {
+      const a = e.target.closest("a");
+      if (a) {
+        e.preventDefault();
+        lead(a.dataset, e);
+      }
+    } });
     this.note = h("div", { class: "status" });
     this.sql = h("section", { class: "main sql" },
       h("div", { class: "tools" },
@@ -903,7 +923,7 @@ export class TablesView {
       if (r.columns) {
         this.out.replaceChildren(h("table", { class: "grid result" },
           h("thead", {}, h("tr", {}, h("th", { class: "num" }), r.columns.map(c => h("th", { scope: "col" }, h("span", {}, c))))),
-          h("tbody", {}, r.rows.map((row, i) => h("tr", {}, h("td", { class: "num" }, String(i + 1)), row.map(v => h("td", { class: `${typeof v == "number" ? "n" : ""} ${v == null ? "empty" : ""}` }, show(v).slice(0, 300))))))));
+          h("tbody", {}, r.rows.map((row, i) => h("tr", {}, h("td", { class: "num" }, String(i + 1)), row.map((v, j) => cell(v, r.columns[j])))))));
         parts.push(r.more ? `First ${r.rows.length.toLocaleString()} rows` : `${r.rows.length.toLocaleString()} ${r.rows.length == 1 ? "row" : "rows"}`);
       } else {
         this.out.replaceChildren();

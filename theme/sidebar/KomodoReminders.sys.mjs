@@ -5,7 +5,7 @@
 /** Reminders: rows in tables.sqlite, shown as Windows notifications when due. */
 
 import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
-import { stamp } from "chrome://browser/content/komodo/KomodoVault.sys.mjs";
+import { KomodoVault, stamp } from "chrome://browser/content/komodo/KomodoVault.sys.mjs";
 import { KomodoTables } from "chrome://browser/content/komodo/KomodoTables.sys.mjs";
 
 const COLS = ["id", "title", "due", "repeat", "link", "done_at", "notified", "created"];
@@ -223,6 +223,17 @@ class Reminders {
     KomodoTables.listen(what => {
       if (what == "reminders" || what == "all") {
         this.tick();
+      }
+    });
+    // A reminder about a note goes along when the note gets a new name.
+    KomodoVault.listen(async e => {
+      if (e.type == "moved" && (await KomodoTables.exists())) {
+        const names = r => [r.replace(/^.*\//, ""), r].map(n => `[[${n.replace(/\.md$/i, "")}]]`);
+        const [short, long] = names(e.from);
+        const to = `[[${KomodoVault.nameFor(e.to)}]]`;
+        if ((await this.list()).some(r => r.link == short || r.link == long)) {
+          await KomodoTables.change(c => c.execute("UPDATE reminders SET link = :to WHERE link IN (:short, :long)", { to, short, long }), { what: "reminders" });
+        }
       }
     });
     // Don't create any files until the person actually uses this.

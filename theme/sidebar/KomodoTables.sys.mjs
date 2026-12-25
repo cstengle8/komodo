@@ -8,15 +8,30 @@
  */
 
 import { Sqlite } from "resource://gre/modules/Sqlite.sys.mjs";
+import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import {
   komodoFolder,
+  KomodoVault,
   stamp,
 } from "chrome://browser/content/komodo/KomodoVault.sys.mjs";
+
+import { MENTIONS, NoteIndex, OURS } from "chrome://browser/content/komodo/KomodoIndex.sys.mjs";
+import { PROJECTS } from "chrome://browser/content/komodo/schema.sys.mjs";
+import { KomodoSites } from "chrome://browser/content/komodo/KomodoSites.sys.mjs";
 
 const HIDDEN = /^(sqlite_|_komodo)/i;
 export const TYPES = ["TEXT", "NUMBER", "DATE", "CHECKBOX"];
 
 export const quote = name => `"${String(name).replaceAll('"', '""')}"`;
+
+/**
+ * Firefox refuses LIKE with a plain text after it, to keep its own code from
+ * building queries out of strings. People typing SQL need it, and a comment in
+ * between is all it takes. Names and text that happen to contain the word stay as they are.
+ */
+function allowLike(sql) {
+  return sql.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|--[^\n]*|\/\*[\s\S]*?\*\/|\blike\b/gi, m => (/^like$/i.test(m) ? `${m}/**/` : m));
+}
 
 /** Splits a script into statements, minding quotes, comments and triggers. */
 export function splitSQL(sql) {
@@ -28,7 +43,7 @@ export function splitSQL(sql) {
   const push = to => {
     const text = sql.slice(from, to).trim();
     if (words.length) {
-      out.push({ sql: text, words });
+      out.push({ sql: allowLike(text), words });
     }
     from = to + 1;
     words = [];
@@ -73,6 +88,18 @@ export function splitSQL(sql) {
   }
   push(sql.length);
   return out;
+}
+
+/** Only looks, never changes anything. */
+function reads(s) {
+  const w = s.words;
+  if (w[0] == "SELECT" || w[0] == "VALUES" || w[0] == "EXPLAIN") {
+    return true;
+  }
+  if (w[0] == "WITH") {
+    return !w.some(x => ["INSERT", "UPDATE", "DELETE", "REPLACE"].includes(x));
+  }
+  return w[0] == "PRAGMA" && !w.includes("=");
 }
 
 export function parseCSV(text) {
@@ -159,6 +186,10 @@ class Tables {
   #snapshot = null; // file to go back to, valid until the next change
   #backedUp = null;
   #stopped = false;
+  #notes = new NoteIndex();
+  #looked = 0;
+  #asking = Promise.resolve();
+  #mentioned = null; // which notes the tables mention
 
   constructor() {
     Sqlite.shutdown.addBlocker("Komodo: closing tables", async () => {
@@ -216,7 +247,19 @@ class Tables {
       }
     }
     await c.execute("CREATE TABLE IF NOT EXISTS _komodo_queries (name TEXT PRIMARY KEY, sql TEXT NOT NULL)");
+    for (const sql of PROJECTS) {
+      await c.execute(sql);
+    }
     return c;
+  }
+
+  /** Makes the notes askable: SELECT * FROM notes, note_tags, note_links, note_tasks, note_props, pages, projects, project_tasks, todo. */
+  async indexNotes() {
+    if (Date.now() - this.#looked > 15000) {
+      await KomodoVault.scan(); // files other programs changed
+      this.#looked = Date.now();
+    }
+    await this.#notes.update(await this.conn(), KomodoVault, KomodoSites);
   }
 
   async rows(sql, params) {
@@ -262,6 +305,10 @@ class Tables {
     this.#snapshot = null;
     const result = transaction ? await c.executeTransaction(() => fn(c)) : await fn(c);
     this.#snapshot = snapshot;
+    this.#mentioned = null;
+    if (big) {
+      await this.#notes.free(c);
+    }
     this.tell(what);
     return result;
   }
@@ -430,7 +477,7 @@ class Tables {
     if (!n) {
       throw new Error("It needs a name.");
     }
-    if (HIDDEN.test(n) || n.toLowerCase() == "reminders") {
+    if (HIDDEN.test(n) || n.toLowerCase() == "reminders" || OURS.includes(n.toLowerCase())) {
       throw new Error(`“${n}” is a name the browser uses itself. Pick another.`);
     }
     if (taken.some(t => t.toLowerCase() == n.toLowerCase())) {
@@ -499,7 +546,7 @@ class Tables {
     }
     const taken = (await this.#taken()).map(t => t.toLowerCase());
     let table = name.trim() || "Imported";
-    for (let k = 2; taken.includes(table.toLowerCase()) || HIDDEN.test(table) || table.toLowerCase() == "reminders"; k++) {
+    for (let k = 2; taken.includes(table.toLowerCase()) || HIDDEN.test(table) || OURS.includes(table.toLowerCase()) || table.toLowerCase() == "reminders"; k++) {
       table = `${name.trim() || "Imported"} ${k}`;
     }
     await this.change(
@@ -521,24 +568,83 @@ class Tables {
     return toCSV(cols, await this.rows(`SELECT ${cols.map(quote).join(", ")} FROM ${quote(info.name)}`));
   }
 
+  /** Which notes are mentioned as [[Note]] in the tables: [[table, name], ...]. */
+  async mentions() {
+    return (this.#mentioned ??= this.#mentions().catch(e => {
+      this.#mentioned = null;
+      throw e;
+    }));
+  }
+
+  async #mentions() {
+    const out = [];
+    for (const { name, view, count } of await this.list()) {
+      if (view || count > 50000) {
+        continue;
+      }
+      const cols = (await this.describe(name)).cols.filter(c => !/INT|REAL|FLOA|DOUB|NUM|DEC|CHECKBOX|DATE|BLOB/.test(c.type));
+      const seen = new Set();
+      for (const c of cols) {
+        for (const [v] of await this.rows(`SELECT DISTINCT ${quote(c.name)} FROM ${quote(name)} WHERE instr(${quote(c.name)}, '[[') LIMIT 2000`)) {
+          for (const m of String(v).matchAll(/\[\[([^\]|#^\n]+)[^\]\n]*\]\]/g)) {
+            seen.add(m[1].trim());
+          }
+        }
+      }
+      out.push(...[...seen].map(n => [name, n]));
+    }
+    return out;
+  }
+
   // ---- The SQL box ----
+
+  /**
+   * One question, for a live table in a note. It can only read: notes come from
+   * all sorts of places, and opening one must never change anything.
+   */
+  async peek(sql, max = 200) {
+    const statements = splitSQL(sql);
+    if (!statements.length) {
+      throw new Error("Write a question for it, like SELECT * FROM todo");
+    }
+    if (statements.length > 1 || !["SELECT", "WITH", "VALUES"].includes(statements[0].words[0]) || !reads(statements[0])) {
+      throw new Error("A live table can only show things. Use one SELECT here, and the SQL box in Tables for changes.");
+    }
+    if (MENTIONS.test(sql)) {
+      await this.indexNotes();
+    }
+    const c = await this.conn();
+    let slow = false;
+    const timer = setTimeout(() => {
+      slow = true;
+      c.interrupt();
+    }, 6000);
+    try {
+      const r = await this.#query(c, statements[0], max);
+      if (slow) {
+        throw new Error("interrupted");
+      }
+      return r;
+    } catch (e) {
+      throw slow ? new Error("That took too long, so it was stopped.") : e;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   async run(script, max = 1000) {
     const statements = splitSQL(script);
     if (!statements.length) {
       return null;
     }
-    const reads = s => {
-      const w = s.words;
-      if (w[0] == "SELECT" || w[0] == "VALUES" || w[0] == "EXPLAIN") {
-        return true;
-      }
-      if (w[0] == "WITH") {
-        return !w.some(x => ["INSERT", "UPDATE", "DELETE", "REPLACE"].includes(x));
-      }
-      return w[0] == "PRAGMA" && !w.includes("=");
-    };
     const alone = s => ["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "VACUUM", "ATTACH", "DETACH", "PRAGMA"].includes(s.words[0]);
+    if (MENTIONS.test(script)) {
+      await this.indexNotes();
+      const taking = statements.map(s => /^create\s+(?:table|view)\s+(?:if\s+not\s+exists\s+)?(?:main\.)?["`[]?(\w+)/i.exec(s.sql)?.[1].toLowerCase()).filter(n => OURS.includes(n));
+      if (taking.length) {
+        await this.#notes.free(await this.conn(), taking);
+      }
+    }
     const started = Date.now();
     let last = null;
     this.#stopped = false;
@@ -576,7 +682,14 @@ class Tables {
     return { ...last, changed, writes, count: statements.length, ms: Date.now() - started };
   }
 
-  async #query(c, s, max) {
+  /** One at a time: they share the view that column names are read from. */
+  #query(c, s, max) {
+    const job = this.#asking.then(() => this.#ask(c, s, max));
+    this.#asking = job.catch(() => {});
+    return job;
+  }
+
+  async #ask(c, s, max) {
     let columns = null;
     if (["SELECT", "WITH", "VALUES"].includes(s.words[0])) {
       // Async statements don't say what their columns are called; a view does.

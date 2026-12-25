@@ -15,7 +15,7 @@ import { button, h, icon, toast } from "./ui.mjs";
 
 const NS = "http://www.w3.org/2000/svg";
 const PREF = "komodo.ink";
-const SIZES = { pen: [1.6, 2.6, 4.6], hi: [10, 16, 26] };
+const { SIZES } = Ink;
 const THINGS = ".kd-math, .kd-table, .kd-pic";
 const ROOM = 8; // under the last stroke
 const paths = new WeakMap(); // stroke -> its path data
@@ -331,7 +331,7 @@ export class Pen {
         return this.#anchors.find(a => a.kind == kind && a.key == key && a.n == n);
       };
       for (const el of page.querySelectorAll(".math, table, img[data-target]")) {
-        if (el.closest(".embedded") || (el.localName != "table" && el.closest("table"))) {
+        if (el.closest(".embedded, .kd-live") || (el.localName != "table" && el.closest("table"))) {
           continue;
         }
         const kind = el.localName == "table" ? "table" : el.localName == "img" ? "picture" : "math";
@@ -433,7 +433,7 @@ export class Pen {
       if (n.nodeType == Node.TEXT_NODE) {
         return NodeFilter.FILTER_ACCEPT;
       }
-      if (n.matches(".embedded, .props, .ink-chip")) {
+      if (n.matches(".embedded, .props, .ink-chip, .kd-live")) {
         return NodeFilter.FILTER_REJECT;
       }
       const norm = n.matches(".math") ? `$${n.dataset.tex.trim()}` : n.localName == "table" ? "|" : n.matches("img[data-target], .kd-ink") ? `!${n.dataset.target}` : null;
@@ -537,58 +537,6 @@ export class Pen {
     }
     const [from, to] = [blocks[0].from, blocks.at(-1).to];
     return this.#source.filter(t => t.from >= from && t.to <= to).map(t => ({ ...t, ...at([t.from, t.to]) }));
-  }
-
-  /**
-   * What a stroke says about the words near it: {mode, parts: [[word, ...], ...]},
-   * or null when it isn't about words.
-   */
-  #meant(s, b, words) {
-    const { p } = s;
-    const [w, h] = [b.x1 - b.x0, b.y1 - b.y0];
-    const reach = Math.hypot(p.at(-2) - p[0], p.at(-1) - p[1]);
-    const loop = reach < (w + h) * 0.35;
-    const cut = (a0, a1, b0, b1) => Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
-    const text = words.filter(o => !o.thing || o.thing == "math");
-    if (s.t == "hi") {
-      const hit = text.filter(o => {
-        for (let i = 0; i < p.length; i += 2) {
-          if (p[i] >= o.x - 1 && p[i] <= o.x + o.w + 1 && Math.abs(p[i + 1] - o.y) < o.h / 2 + 2) {
-            return true;
-          }
-        }
-        return false;
-      });
-      return hit.length ? this.#shape(hit) : null;
-    }
-    // Under or through the words of one row.
-    if (w >= 16 && h <= 16 && h <= Math.max(11, w * 0.08) && !(loop && h > 11)) {
-      const y = (b.y0 + b.y1) / 2;
-      const row = text.filter(o => y >= o.y - o.h / 2 && y <= o.y + o.h / 2 + 7 && (cut(b.x0, b.x1, o.x, o.x + o.w) > o.w * 0.35 || cut(b.x0, b.x1, o.x, o.x + o.w) > w * 0.35));
-      const rows = Ink.rowsOf(row);
-      const best = row.filter((_, i) => rows[i] == rows[0]);
-      if (best.length) {
-        return { mode: "words", parts: [best] };
-      }
-    }
-    // An arrow or a line from one place to another.
-    // It may start from a circle around the word instead of the word itself.
-    const gap = (o, x, y) => Math.hypot(Math.max(o.x - x, x - o.x - o.w, 0), Math.max(Math.abs(y - o.y) - o.h / 2, 0));
-    const end = (x, y) => words.filter(o => gap(o, x, y) < 15).sort((m, n) => gap(m, x, y) - gap(n, x, y) || Math.abs(x - m.x - m.w / 2) - Math.abs(x - n.x - n.w / 2))[0];
-    const [a, z] = [end(p[0], p[1]), end(p.at(-2), p.at(-1))];
-    // Around, or scratched out: it covers whole words.
-    const over = words.filter(o => cut(b.x0, b.x1, o.x, o.x + o.w) > o.w * 0.6 && o.y > b.y0 && o.y < b.y1 && h > o.h * 0.55);
-    if (a && z && a != z && reach > 45 && !loop && (Math.abs(a.y - z.y) > Math.max(a.h, z.h) * 0.6 || h > 26)) {
-      return { mode: "link", parts: [[a], [z]] };
-    }
-    if (over.length && (loop || Ink.rowsOf(over).every(n => !n))) {
-      return this.#shape(over);
-    }
-    return null;
-  }
-
-  #shape(words) {
-    return { mode: Ink.rowsOf(words).some(Boolean) ? "block" : "words", parts: [words] };
   }
 
   /** Puts a stroke on words. mark: one that's already there to add it to. */
@@ -1049,7 +997,7 @@ export class Pen {
 
     // What it says about the words, or about the one equation or picture it's on.
     const words = this.#around(b, 18).filter(o => !o.far);
-    const meant = this.#meant(s, b, words);
+    const meant = Ink.meaning(s, b, words);
     if (meant) {
       const all = meant.parts.flat();
       const only = all.length == 1 && all[0].thing && things.find(t => t.anchor.item.from == all[0].from);

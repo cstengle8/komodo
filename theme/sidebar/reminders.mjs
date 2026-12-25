@@ -5,6 +5,7 @@
 const { KomodoReminders: Store, parseReminder, toText, when, REPEATS } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoReminders.sys.mjs");
 const { KomodoTables } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoTables.sys.mjs");
 import { ask, button, fail, h, icon, menu, openLink, toast } from "./ui.mjs";
+import { lead } from "./live.mjs";
 
 const EVERY = { daily: "Every day", weekdays: "Weekdays", weekly: "Every week", monthly: "Every month", yearly: "Every year" };
 
@@ -35,7 +36,7 @@ export class RemindersView {
     if (remind) {
       this.link = remind.link;
       this.from = remind.title.replace(/\s+/g, " ").trim().slice(0, 120);
-      this.input.value = `${this.from} `;
+      this.input.value = `${this.from} ${remind.when ?? ""}`;
       this.input.focus();
       this.input.setSelectionRange(this.input.value.length, this.input.value.length);
       this.preview();
@@ -62,7 +63,8 @@ export class RemindersView {
       const p = this.parse();
       parts.push(p.due ? `${when(p.due)}${p.repeat ? `, ${EVERY[p.repeat].toLowerCase()}` : ""}` : "No time set. Add one, like “tomorrow 9am”.");
       if (this.link) {
-        parts.push(p.due ? ", with a link to the page" : " It'll link to the page.");
+        const what = this.link.startsWith("[[") ? "note" : "page";
+        parts.push(p.due ? `, with a link to the ${what}` : ` It'll link to the ${what}.`);
       }
     }
     this.hint.replaceChildren(...parts);
@@ -147,8 +149,13 @@ export class RemindersView {
       h("button", { type: "button", class: "what", title: "Change", onclick: () => this.edit(r) },
         h("span", { class: "name" }, r.title),
         (r.due || r.repeat) && h("span", { class: "sub" }, r.repeat && icon("repeat"), when(r.done_at ?? r.due), r.repeat && ` · ${EVERY[r.repeat] ?? r.repeat}`)),
-      r.link && button("link", `Open ${r.link}`, e => openLink(r.link, e)),
+      r.link && button("link", `Open ${r.link.replace(/^\[\[|\]\]$/g, "")}`, e => this.follow(r.link, e)),
       !r.done_at && button("clock", "Later", e => this.later(e.currentTarget, r)));
+  }
+
+  follow(link, e) {
+    const note = /^\[\[(.+)\]\]$/.exec(link)?.[1];
+    note ? lead({ note }, e) : openLink(link, e);
   }
 
   later(anchor, r) {
@@ -190,7 +197,7 @@ export class RemindersView {
         { name: "title", label: "What", value: r.title },
         { name: "due", label: "When", value: r.due ?? "", placeholder: "tomorrow 3pm, or 2027-01-05 09:00" },
         { name: "repeat", label: "Repeat", type: "select", value: r.repeat ?? "", options: REPEATS.map(x => [x, EVERY[x] ?? "Never"]) },
-        { name: "link", label: "Link", value: r.link ?? "", placeholder: "Optional" },
+        { name: "link", label: "Link", value: r.link ?? "", placeholder: "A web address or a [[Note]]" },
       ],
       check: x => {
         const title = x.title.trim();
@@ -210,8 +217,8 @@ export class RemindersView {
           throw new Error("A repeating reminder needs a first time.");
         }
         const link = x.link.trim() || null;
-        if (link && !/^https?:\/\//i.test(link)) {
-          throw new Error("The link should start with https://");
+        if (link && !/^(https?:\/\/|\[\[.+\]\]$)/i.test(link)) {
+          throw new Error("The link should start with https://, or be a note like [[Groceries]].");
         }
         return { title, due, repeat, link, ...(due != r.due ? { notified: null } : {}) };
       },

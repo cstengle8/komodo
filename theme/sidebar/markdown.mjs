@@ -168,7 +168,11 @@ R.embed = (ts, i) => `<span class="embed" data-note="${esc(ts[i].meta.target)}" 
 R.tag = (ts, i) => `<a class="tag" data-tag="${esc(ts[i].content)}">#${esc(ts[i].content)}</a>`;
 R.image = (ts, i) => `<span class="picture" data-src="${esc(ts[i].attrGet("src"))}" data-label="${esc(ts[i].content)}"></span>`;
 
-const OK_ATTRS = new Set(["class", "start", "data-line", "data-tex", "data-note", "data-label", "data-tag", "data-src"]);
+const fence = R.fence;
+R.fence = (ts, i, ...rest) =>
+  /^\s*sql\s+live\b/i.test(ts[i].info) ? `<div class="kd-live" data-sql="${esc(ts[i].content.replace(/\n$/, ""))}"></div>` : fence(ts, i, ...rest);
+
+const OK_ATTRS = new Set(["data-sql", "class", "start", "data-line", "data-tex", "data-note", "data-label", "data-tag", "data-src"]);
 const OK_TAGS = new Set("a,p,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote,pre,code,em,strong,s,del,mark,hr,br,table,thead,tbody,tr,th,td,span,div".split(","));
 
 /** Copies a parsed tree, letting only known-harmless parts through. */
@@ -253,6 +257,9 @@ export function render(text, host, depth = 0) {
 
   for (const el of out.querySelectorAll(".math")) {
     drawMath(el);
+  }
+  for (const el of out.querySelectorAll(".kd-live")) {
+    host.live(el);
   }
   for (const li of out.querySelectorAll("li[data-line]")) {
     const first = li.firstElementChild?.localName == "p" ? li.firstElementChild.firstChild : li.firstChild;

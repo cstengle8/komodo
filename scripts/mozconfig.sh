@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Prints the Firefox build settings. Uses SHORT and BIN from config.env.
+# FAST=1 adds the optimizations Mozilla uses for its own releases.
 set -euo pipefail
 cat <<EOF
 ac_add_options --enable-application=browser
@@ -11,8 +12,7 @@ ac_add_options --with-branding=browser/branding/$BIN
 ac_add_options --enable-update-channel=esr
 mk_add_options MOZ_OBJDIR=$OBJ
 
-# Release build. No link-time or profile optimization: they don't fit in
-# the time and memory of GitHub's free machines.
+# Release build. The big optimizations are at the end, when FAST=1.
 ac_add_options --enable-release
 ac_add_options --enable-optimize
 ac_add_options --disable-debug
@@ -41,4 +41,34 @@ EOF
 if [ -n "${SAFEBROWSING_KEY:-}" ]; then
   printf '%s' "$SAFEBROWSING_KEY" > "$HOME/safebrowsing.key"
   echo "ac_add_options --with-google-safebrowsing-api-keyfile=$HOME/safebrowsing.key"
+fi
+
+# Mozilla records which parts of Firefox are busy while it browses real pages,
+# and compiles those for speed (profile-guided, and across files at link time).
+# The recording is public, so we use the same one. It's kept with the finished
+# work from earlier builds: a new one would mean compiling everything again.
+if [ "${FAST:-}" = 1 ]; then
+  major=${VERSION%%.*}
+  dir="${SCCACHE_DIR:-$HOME/sccache}/komodo-profile"
+  mkdir -p "$dir"
+  data="$dir/$VERSION.profdata"
+  if [ ! -s "$data" ]; then
+    url="https://firefox-ci-tc.services.mozilla.com/api/index/v1/task/gecko.v2.mozilla-esr$major.latest.firefox.win64-profile/artifacts/public/build/profdata.tar.xz"
+    tmp=$(mktemp -d)
+    if curl -fsSL --retry 4 --max-time 600 -o "$tmp/p.tar.xz" "$url" && tar -xJf "$tmp/p.tar.xz" -C "$tmp" merged.profdata; then
+      rm -f "$dir"/*.profdata
+      mv "$tmp/merged.profdata" "$data"
+    else
+      echo "::warning::Couldn't get Mozilla's profile, so this build is the slower kind." >&2
+    fi
+  fi
+  if [ -s "$data" ]; then
+    touch "$data"
+    echo "Optimized build, with the profile from $data" >&2
+    cat <<EOF
+ac_add_options --enable-profile-use=cross
+ac_add_options --with-pgo-profile-path=$data
+ac_add_options --enable-lto=cross,thin
+EOF
+  fi
 fi

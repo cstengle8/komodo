@@ -9,6 +9,7 @@
  */
 
 import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
+import { parseNote } from "chrome://browser/content/komodo/KomodoIndex.sys.mjs";
 import { fromJSON, fromSVG, toJSON, toSVG } from "chrome://browser/content/komodo/KomodoInk.sys.mjs";
 
 const SAVE_AFTER = 700;
@@ -17,7 +18,6 @@ const MAX_DEPTH = 12;
 const BIG = 2 * 1024 * 1024;
 const PICTURES = /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i;
 const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)$/i;
-const FENCES = /^(```|~~~)[\s\S]*?^\1|`[^`\n]+`/gm;
 
 export function documentsFolder() {
   for (const key of ["Docs", "Pers", "Home"]) {
@@ -670,25 +670,63 @@ class Vault {
   /** Reads whatever has changed since the last time. */
   async load() {
     const stale = this.notes().filter(
-      f => f.size < BIG && this.#texts.get(f.rel)?.mtime != f.mtime
+      f => {
+        const t = this.#texts.get(f.rel);
+        return f.size < BIG && (t?.mtime != f.mtime || (this.#docs.get(f.rel)?.text ?? t.text) != t.text);
+      }
     );
     for (let i = 0; i < stale.length; i += 60) {
       await Promise.all(
         stale.slice(i, i + 60).map(async f => {
           try {
             const text = this.#docs.get(f.rel)?.text ?? new TextDecoder().decode(await IOUtils.read(this.path(f.rel)));
-            const bare = text.replace(FENCES, " ");
             this.#texts.set(f.rel, {
               mtime: f.mtime,
               text,
               lower: text.toLowerCase(),
-              links: [...bare.matchAll(/\[\[([^\]\n]+)\]\]/g)].map(m => m[1]),
-              tags: [...new Set([...bare.matchAll(/(?:^|[\s(])#([\p{L}_][\p{L}\p{N}_/-]*)/gu)].map(m => m[1]))],
+              ...parseNote(text.replace(/\r\n/g, "\n")),
             });
           } catch {}
         })
       );
     }
+  }
+
+  /** Every note with what's in it: Map(rel -> {title, dir, modified, links, tags, tasks, props, words, live}). */
+  async parsed() {
+    await this.load();
+    const out = new Map();
+    for (const f of this.notes()) {
+      const t = this.#texts.get(f.rel);
+      if (t) {
+        const { day, time } = stamp(new Date(f.mtime));
+        out.set(f.rel, { ...t, title: f.title, dir: f.dir, modified: `${day} ${time}` });
+      }
+    }
+    return out;
+  }
+
+  /** How to write a link to a note: its title, or its path if two share one. */
+  nameFor(rel) {
+    const title = titleOf(rel);
+    return this.resolve(title) == rel ? title : rel.replace(/\.md$/i, "");
+  }
+
+  /** Ticks a task from somewhere else. False if the note no longer has it there. */
+  async tick(rel, line, on, source = null) {
+    await this.load();
+    const task = this.#texts.get(rel)?.tasks.find(t => t.line == line);
+    const doc = await this.open(rel);
+    const lines = doc.text.split("\n");
+    const next = lines[line]?.replace(/^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+)\[[ xX]\]/, `$1[${on ? "x" : " "}]`);
+    if (!task || doc.readonly || next == null || !lines[line].includes(task.text)) {
+      return false;
+    }
+    if (next != lines[line]) {
+      lines[line] = next;
+      this.edit(rel, lines.join("\n"), source);
+    }
+    return true;
   }
 
   async search(query, limit = 80) {

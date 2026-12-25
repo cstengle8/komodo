@@ -33,3 +33,6 @@ pref("extensions.htmlaboutaddons.recommendations.enabled", false);
 // Updates come from this project's own GitHub releases
 pref("app.update.BITS.enabled", false);
 pref("app.update.interval", 21600);
+
+// No "new look" notice at the top of Settings.
+pref("browser.settings-redesign.promo.dismissed", true);
