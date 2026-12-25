@@ -9,6 +9,7 @@
  */
 
 import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
+import { fromJSON, fromSVG, toJSON, toSVG } from "chrome://browser/content/komodo/KomodoInk.sys.mjs";
 
 const SAVE_AFTER = 700;
 const MAX_FILES = 20000;
@@ -62,12 +63,15 @@ export function stamp(date = new Date()) {
 const missing = e => DOMException.isInstance(e) && e.name == "NotFoundError";
 const titleOf = rel => rel.slice(rel.lastIndexOf("/") + 1).replace(/\.md$/i, "");
 const dirOf = rel => rel.slice(0, Math.max(0, rel.lastIndexOf("/")));
+/** Where the marks on a note are kept. */
+export const marksFile = rel => rel.replace(/\.md$/i, ".ink.json");
 
 class Vault {
   #listeners = new Set();
   #docs = new Map(); // rel -> {text, saved, mtime, crlf, bom, timer, readonly}
   #files = new Map(); // rel -> {rel, title, dir, mtime, size, note}
   #texts = new Map(); // rel -> {mtime, text, links, tags}
+  #ink = new Map(); // rel of an .ink.svg or .ink.json -> {rel, list, saved, mtime, timer}
   #byName = new Map(); // lower-case title or file name -> [rel]
   #scanning = null;
   #queue = Promise.resolve();
@@ -91,6 +95,7 @@ class Vault {
     Services.prefs.setStringPref("komodo.notes.folder", path);
     this.#root = null;
     this.#docs.clear();
+    this.#ink.clear();
     this.#files.clear();
     this.#texts.clear();
     this.#byName.clear();
@@ -197,6 +202,14 @@ class Vault {
           await this.open(rel);
           this.#tell({ type: "text", rel, source: null });
         } catch {}
+      }
+    }
+    for (const [rel, ink] of [...this.#ink]) {
+      const f = files.get(rel);
+      if (f && ink.mtime && !ink.dirty && f.mtime != ink.mtime) {
+        this.#ink.delete(rel);
+        await this.loadInk(rel);
+        this.#tell({ type: "ink", rel, source: null });
       }
     }
     if (changed) {
@@ -378,6 +391,11 @@ class Vault {
         this.save(rel);
       }
     }
+    for (const ink of this.#ink.values()) {
+      if (ink.dirty) {
+        this.#saveInk(ink);
+      }
+    }
     await this.#queue;
   }
 
@@ -446,6 +464,7 @@ class Vault {
     const next = caseOnly ? `${dir ? `${dir}/` : ""}${name}.md` : await this.#free(dir, name);
     await IOUtils.makeDirectory(PathUtils.parent(this.path(next)), { createAncestors: true });
     await IOUtils.move(this.path(rel), this.path(next), { noOverwrite: !caseOnly });
+    await this.#moveMarks(rel, next);
     const newTitle = titleOf(next);
     this.#docs.delete(rel);
     for (const { rel: from } of linked) {
@@ -474,20 +493,171 @@ class Vault {
     const to = PathUtils.join(this.root, ".trash", `${titleOf(rel)} ${s.day} ${s.file}.md`);
     await IOUtils.makeDirectory(PathUtils.parent(to), { createAncestors: true });
     await IOUtils.move(this.path(rel), to);
+    const marks = marksFile(rel);
+    const marksTo = to.replace(/\.md$/, ".ink.json");
+    await this.flush();
+    this.#ink.delete(marks);
+    const marked = await IOUtils.exists(this.path(marks));
+    if (marked) {
+      await IOUtils.move(this.path(marks), marksTo);
+    }
     this.#docs.delete(rel);
     await this.scan();
     this.#tell({ type: "gone", rel });
     return async () => {
       await IOUtils.makeDirectory(PathUtils.parent(this.path(rel)), { createAncestors: true });
       await IOUtils.move(to, this.path(rel), { noOverwrite: true });
+      if (marked) {
+        await IOUtils.move(marksTo, this.path(marks), { noOverwrite: true });
+      }
       await this.scan();
     };
   }
 
+  /** Where pictures already live, or where they should. */
+  #pictures() {
+    return [...this.#files.values()].find(f => /(^|\/)(attachments|assets|images)$/i.test(f.dir))?.dir ?? "Attachments";
+  }
+
+  // ---- Ink ----
+  // Drawings are .ink.svg files among the pictures. Marks on equations, tables
+  // and pictures are in "Note.ink.json", next to "Note.md".
+
+  /** The file behind ![[Drawing.ink.svg]], also one that isn't on disk yet. */
+  inkRel(target, from) {
+    const name = target.slice(target.lastIndexOf("/") + 1);
+    return this.resolve(target, from) ?? [...this.#ink.keys()].find(k => k.slice(k.lastIndexOf("/") + 1) == name) ?? null;
+  }
+
+  /** {list} if it's loaded, else undefined. A picture that isn't ours has no list. */
+  inkAt(rel) {
+    return this.#ink.get(rel);
+  }
+
+  async loadInk(rel) {
+    if (this.#ink.has(rel)) {
+      return this.#ink.get(rel);
+    }
+    const ink = { rel, list: [], mtime: 0, dirty: false };
+    try {
+      ink.mtime = (await IOUtils.stat(this.path(rel))).lastModified;
+      const text = await IOUtils.readUTF8(this.path(rel));
+      ink.list = rel.endsWith(".json") ? fromJSON(text) : fromSVG(text);
+    } catch (e) {
+      if (!missing(e)) {
+        console.error("Komodo: could not read", rel, e);
+        ink.list = null; // leave a damaged file alone
+      } else if (rel.endsWith(".svg")) {
+        ink.lost = true;
+      }
+    }
+    if (!this.#ink.has(rel)) {
+      this.#ink.set(rel, ink);
+    }
+    return this.#ink.get(rel);
+  }
+
+  newInk() {
+    const s = stamp();
+    const dir = this.#pictures();
+    let rel;
+    for (let i = 1; !rel || this.#ink.has(rel) || this.#files.has(rel); i++) {
+      rel = `${dir}/Drawing ${s.day} ${s.file}${i > 1 ? ` ${i}` : ""}.ink.svg`;
+    }
+    this.#ink.set(rel, { rel, list: [], mtime: 0, dirty: false });
+    this.inkChanged(rel, null);
+    return { rel, name: rel.slice(rel.lastIndexOf("/") + 1) };
+  }
+
+  /** Call after changing a list. Saves itself shortly after. */
+  inkChanged(rel, source) {
+    const ink = this.#ink.get(rel);
+    if (!ink?.list) {
+      return;
+    }
+    if (!ink.gone) {
+      ink.dirty = true;
+      clearTimeout(ink.timer);
+      ink.timer = setTimeout(() => this.#saveInk(ink), SAVE_AFTER);
+    }
+    this.#tell({ type: "ink", rel, source });
+  }
+
+  /** Undo brought it back. */
+  keepInk(rel) {
+    const ink = this.#ink.get(rel);
+    if (ink) {
+      ink.gone = false;
+    }
+  }
+
+  /** A drawing that was taken back, or rubbed out completely. */
+  dropInk(rel) {
+    const ink = this.#ink.get(rel);
+    if (ink) {
+      clearTimeout(ink.timer);
+      ink.dirty = false;
+      ink.gone = true;
+      this.#queue = this.#queue.then(() => ink.gone && IOUtils.remove(this.path(rel), { ignoreAbsent: true })).catch(() => {});
+    }
+  }
+
+  #saveInk(ink) {
+    clearTimeout(ink.timer);
+    this.#queue = this.#queue.then(async () => {
+      if (!ink.dirty || ink.gone || this.#ink.get(ink.rel) != ink) {
+        return;
+      }
+      ink.dirty = false;
+      const path = this.path(ink.rel);
+      const json = ink.rel.endsWith(".json");
+      try {
+        if (json && !ink.list.length) {
+          await IOUtils.remove(path, { ignoreAbsent: true });
+          return;
+        }
+        await IOUtils.makeDirectory(PathUtils.parent(path), { createAncestors: true });
+        await this.#write(path, json ? toJSON(ink.list) : toSVG(ink.list), {});
+        ink.mtime = (await IOUtils.stat(path)).lastModified;
+        ink.fails = 0;
+      } catch (e) {
+        console.error("Komodo: could not save ink", ink.rel, e);
+        ink.dirty = true;
+        ink.fails = (ink.fails ?? 0) + 1;
+        ink.timer = setTimeout(() => this.#saveInk(ink), Math.min(60000, 2000 * ink.fails));
+        if (ink.fails == 3) {
+          this.#tell({ type: "error", rel: ink.rel, message: "Can't save your drawing yet. It's still here and I'll keep trying. Check that the notes folder is reachable." });
+        }
+        return;
+      }
+      if (!json) {
+        const known = this.#files.has(ink.rel);
+        const { size } = await IOUtils.stat(path);
+        this.#files.set(ink.rel, { rel: ink.rel, title: titleOf(ink.rel), dir: dirOf(ink.rel), mtime: ink.mtime, size, note: false });
+        known || this.#reindex();
+      }
+    });
+    return this.#queue;
+  }
+
+  async #moveMarks(from, to) {
+    await this.flush();
+    const [a, b] = [marksFile(from), marksFile(to)];
+    const ink = this.#ink.get(a);
+    this.#ink.delete(a);
+    this.#ink.delete(b);
+    if (ink) {
+      ink.rel = b; // the same marks, so anyone drawing right now can carry on
+      this.#ink.set(b, ink);
+    }
+    if (await IOUtils.exists(this.path(a))) {
+      await IOUtils.move(this.path(a), this.path(b), { noOverwrite: a.toLowerCase() != b.toLowerCase() });
+    }
+  }
+
   async addPicture(bytes, ext, from) {
     const s = stamp();
-    const known = [...this.#files.values()].find(f => /(^|\/)(attachments|assets|images)$/i.test(f.dir));
-    const dir = known?.dir ?? "Attachments";
+    const dir = this.#pictures();
     const rel = await this.#free(dir, `Pasted ${s.day} ${s.file}`, `.${ext}`);
     await IOUtils.makeDirectory(PathUtils.parent(this.path(rel)), { createAncestors: true });
     await IOUtils.write(this.path(rel), bytes, { mode: "create" });

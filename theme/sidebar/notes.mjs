@@ -5,6 +5,7 @@
 const { KomodoVault: Vault, safeName, stamp } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoVault.sys.mjs");
 import { ask, button, debounce, fail, h, icon, menu, openLink, pickFile, plain, toast } from "./ui.mjs";
 import { render } from "./markdown.mjs";
+import { Pen } from "./ink.mjs";
 
 const pref = "komodo.notes.open";
 const dirOf = rel => rel.slice(0, Math.max(0, rel.lastIndexOf("/")));
@@ -55,6 +56,7 @@ export class NotesView {
       { label: "In the text  (Ctrl+M)", run: () => this.ed.equation(false) },
       { label: "On its own line  (Ctrl+Shift+M)", run: () => this.ed.equation(true) },
     ]), { class: "ib sum" });
+    this.penButton = button("pen", "Draw (Alt+P)", () => this.pen.toggle(), { "aria-pressed": "false" });
     this.page = h("article", { class: "page", onclick: e => this.click(e), onauxclick: e => this.click(e),
       onkeydown: e => e.key == "Enter" && e.target.localName == "a" && this.click(e),
       ondblclick: e => !e.target.closest("a, input, pre") && this.readable && this.setEditing(true, true) });
@@ -65,10 +67,12 @@ export class NotesView {
       h("div", { class: "tools" },
         button("back", "Back to the list", () => this.goBack(), { class: "ib back" }),
         h("div", { class: "head" }, this.title, this.where),
+        this.penButton,
         this.sum,
         this.flip,
         button("more", "More", e => this.noteMenu(e.currentTarget))),
       this.body, this.refs);
+    this.pen = new Pen(this);
     this.empty = h("section", { class: "main blank" }, h("p", {}, "Pick a note, or press Ctrl+N for a new one."));
     this.el = h("div", { class: "split notes" }, this.side, this.empty);
     addEventListener("keydown", e => this.el.isConnected && !document.querySelector("dialog[open]") && this.shortcut(e));
@@ -111,6 +115,8 @@ export class NotesView {
         this.close();
       }
       this.list();
+    } else if (e.type == "ink") {
+      this.pen.heard(e);
     } else if (e.type == "error") {
       toast(e.message, null, { error: true });
     } else if (e.type == "gone" && e.rel == this.rel) {
@@ -248,6 +254,7 @@ export class NotesView {
   async open(rel, { heading = "", quiet = false, edit = null, follow = false } = {}) {
     try {
       const [doc] = await Promise.all([Vault.open(rel), this.editor()]);
+      await this.pen.preload(rel, doc.text);
       if (this.rel && this.rel != rel) {
         Vault.save(this.rel);
       }
@@ -256,8 +263,10 @@ export class NotesView {
       } else if (!follow) {
         this.back = [];
       }
+      this.pen.stop();
       this.rel = rel;
       this.readable = !doc.readonly;
+      this.pen.load(this.ed);
       this.ed.load(doc.text, doc.readonly);
       this.scroll.scrollTop = 0;
       this.head();
@@ -287,6 +296,7 @@ export class NotesView {
   }
 
   close() {
+    this.pen.stop();
     this.rel = null;
     this.back = [];
     this.main.isConnected && this.main.replaceWith(this.empty);
@@ -331,6 +341,9 @@ export class NotesView {
         changed: text => Vault.edit(this.rel, text, this.id),
         paste: e => this.paste(e),
         menu: e => this.editMenu(e),
+        drawn: u => this.pen.drawn(u),
+        pen: () => this.pen.start(),
+        inkHeight: t => this.pen.height(t),
       }, {
         spellcheck: Services.prefs.getBoolPref("komodo.notes.spellcheck", false),
         source: Services.prefs.getBoolPref("komodo.notes.source", false),
@@ -344,6 +357,7 @@ export class NotesView {
   host(at) {
     return {
       exists: t => !!Vault.resolve(t, at()),
+      ink: t => /\.ink\.svg$/i.test(t) && !!Vault.inkRel(t, at()),
       picture: t => {
         const r = Vault.resolve(t, at());
         return r && !/\.md$/i.test(r) ? PathUtils.toFileURI(Vault.path(r)) : null;
@@ -360,6 +374,10 @@ export class NotesView {
 
   /** chosen: the person flipped it, so new notes open the same way. */
   setEditing(on, chosen = false, focus = true) {
+    if (!on && this.pen.on) {
+      this.pen.fromReading = false;
+      this.pen.stop();
+    }
     this.editing = on && this.readable;
     if (chosen) {
       this.reading = !this.editing;
@@ -386,6 +404,7 @@ export class NotesView {
       const top = this.scroll.scrollTop;
       try {
         this.page.replaceChildren(render(text, this.host(() => rel)));
+        this.pen.dress();
       } catch (e) {
         console.error(e);
         this.page.replaceChildren(h("pre", {}, text));
@@ -495,10 +514,12 @@ export class NotesView {
     e.preventDefault();
     const has = !!this.ed.selected();
     menu(null, [
+      ...this.pen.menuFor(e.target),
       has && { label: "Cut", run: () => { this.ed.focus(); document.execCommand("cut"); } },
       has && { label: "Copy", run: () => { this.ed.focus(); document.execCommand("copy"); } },
       { label: "Paste", run: async () => this.ed.insert(await navigator.clipboard.readText()) },
       null,
+      { label: "Draw  (Alt+P)", run: () => this.pen.start() },
       { label: "Equation", run: () => this.ed.equation(false) },
       { label: "Equation on its own line", run: () => this.ed.equation(true) },
     ].filter(x => x !== false), { x: e.clientX, y: e.clientY });
@@ -506,6 +527,12 @@ export class NotesView {
   }
 
   shortcut(e) {
+    if (e.altKey && !e.ctrlKey && !e.shiftKey && e.key.toLowerCase() == "p" && this.rel) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.pen.toggle();
+      return;
+    }
     if (!e.ctrlKey || e.altKey || e.shiftKey) {
       return;
     }
@@ -638,6 +665,9 @@ export class NotesView {
     const on = Services.prefs.getBoolPref(name, false);
     return { label, checked: on, run: () => {
       Services.prefs.setBoolPref(name, !on);
+      if (what == "source" && this.ed) {
+        this.pen.load(this.ed);
+      }
       this.ed?.set(what, !on);
     } };
   }

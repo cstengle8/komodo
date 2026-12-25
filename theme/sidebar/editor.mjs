@@ -17,7 +17,7 @@ import { h, toast } from "./ui.mjs";
 
 const CM = await import("resource://devtools/client/shared/sourceeditor/codemirror6/codemirror6.bundle.mjs");
 const { EditorView, Decoration, WidgetType, keymap, showTooltip, placeholder, drawSelection } = CM.codemirrorView;
-const { EditorState, StateField, StateEffect, Annotation, Compartment, EditorSelection, Prec } = CM.codemirrorState;
+const { EditorState, StateField, StateEffect, Transaction, Annotation, Compartment, EditorSelection, Prec } = CM.codemirrorState;
 const { autocompletion, completionKeymap, snippetCompletion } = CM.codemirrorAutocomplete;
 const { search, searchKeymap } = CM.codemirrorSearch;
 const { history, historyKeymap } = findHistory();
@@ -113,7 +113,8 @@ export function scan(text) {
     const bar = x[2].indexOf("|");
     const target = bar < 0 ? x[2] : x[2].slice(0, bar);
     const label = bar < 0 ? "" : x[2].slice(bar + 1);
-    items.push(x[1] ? { type: "picture", target, label, from, to } : { type: "wiki", target, from, to, inner: bar < 0 ? [from + 2, to - 2] : [from + 3 + bar, to - 2] });
+    const ink = x[1] && /\.ink\.svg$/i.test(target) && !text.slice(lineStart(from), from).trim() && !text.slice(to, lineEnd(to)).trim();
+    items.push(x[1] ? { type: "picture", target, label, from, to, ...(ink ? { ink, lineFrom: lineStart(from), lineTo: lineEnd(to) } : {}) } : { type: "wiki", target, from, to, inner: bar < 0 ? [from + 2, to - 2] : [from + 3 + bar, to - 2] });
     hide(from, to);
   });
   each(/(!?)\[([^\]\n]*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)(?:\s+"[^"\n]*")?\)/g, (x, from, to) => {
@@ -214,6 +215,26 @@ class Drawn extends WidgetType {
   }
   ignoreEvent() {
     return this.inert;
+  }
+}
+
+/** Room for a drawing. ink.mjs fills it in. */
+class InkWidget extends WidgetType {
+  constructor(target, width, tall) {
+    super();
+    Object.assign(this, { target, width, tall });
+  }
+  eq(o) {
+    return o.target == this.target && o.width == this.width;
+  }
+  toDOM() {
+    return h("div", { class: "kd-ink", title: "Click to draw", data: { target: this.target, width: this.width } });
+  }
+  get estimatedHeight() {
+    return this.tall;
+  }
+  ignoreEvent() {
+    return false;
   }
 }
 
@@ -342,7 +363,12 @@ class FieldWidget extends WidgetType {
           leave("after");
         }
       }, true);
-      box.addEventListener("keydown", e => e.stopPropagation()); // the note has keys of its own
+      box.addEventListener("keydown", e => {
+        e.stopPropagation(); // the note has keys of its own
+        if (e.ctrlKey && e.key.toLowerCase() == "m") {
+          e.preventDefault(); // already here, so don't mute the tab or open the phone view
+        }
+      });
       mf.addEventListener("focusout", () => setTimeout(() => !box.gone && !mf.hasFocus() && document.hasFocus() && leave("after", false), 60));
       requestAnimationFrame(() => {
         mf.focus();
@@ -452,12 +478,21 @@ function build(state, items, focus, field, host) {
         }
         break;
       case "picture": {
+        if (i.ink && host.ink(i.target)) {
+          if (inside(i)) {
+            cls(i.from, i.to, "kd-src");
+          } else {
+            const w = /(?:^|\|)(\d+)(?:x\d+)?$/.exec(i.label)?.[1] ?? "";
+            out.push(Decoration.replace({ widget: new InkWidget(i.target, w, host.inkHeight(i.target)), block: true }).range(i.lineFrom, i.lineTo));
+          }
+          break;
+        }
         const url = host.picture(decode(i.target));
         if (touch(i.from, i.to) || !url) {
           cls(i.from, i.to, url ? "kd-src" : "kd-link", url ? null : { "data-note": i.target });
         } else {
           const w = /(?:^|\|)(\d+)(?:x\d+)?$/.exec(i.label)?.[1];
-          out.push(Decoration.replace({ widget: new Drawn(`p${url} ${w}`, () => h("img", { src: url, width: w, alt: w ? "" : i.label })) }).range(i.from, i.to));
+          out.push(Decoration.replace({ widget: new Drawn(`p${url} ${w}`, () => h("span", { class: "kd-pic" }, h("img", { src: url, width: w, alt: w ? "" : i.label }))) }).range(i.from, i.to));
         }
         break;
       }
@@ -790,6 +825,37 @@ const dollars = EditorView.inputHandler.of((view, from, to, text) => {
   return true;
 });
 
+const inkLine = (state, line) => /^\s*!\[\[[^\]\n]+\.ink\.svg(\|[^\]\n]*)?\]\]\s*$/i.test(line.text) && state.field(live, false)?.items.some(i => i.ink && i.lineFrom == line.from);
+
+/** Words typed at the edge of a drawing go on a line of their own. */
+const besideInk = EditorView.inputHandler.of((view, from, to, text) => {
+  const line = view.state.doc.lineAt(from);
+  if (from != to || (from != line.from && from != line.to) || !inkLine(view.state, line)) {
+    return false;
+  }
+  const before = from == line.from;
+  view.dispatch({ changes: { from, insert: before ? `${text}\n` : `\n${text}` }, selection: { anchor: from + text.length + (before ? 0 : 1) }, userEvent: "input.type", scrollIntoView: true });
+  return true;
+});
+
+/** Backspace just after a drawing takes the drawing, not a letter of its file name. */
+function eraseInk(view) {
+  const { from, to } = view.state.selection.main;
+  const line = view.state.doc.lineAt(from);
+  if (from != to) {
+    return false;
+  }
+  if (from == line.to && from > line.from && inkLine(view.state, line)) {
+    view.dispatch({ changes: { from: line.from, to: Math.min(line.to + 1, view.state.doc.length) }, userEvent: "delete" });
+    return true;
+  }
+  if (from == line.from && line.number > 1 && line.text && inkLine(view.state, view.state.doc.line(line.number - 1))) {
+    view.dispatch({ selection: { anchor: from - 1 } });
+    return true;
+  }
+  return false;
+}
+
 // ---- The editor -------------------------------------------------------------
 
 /**
@@ -826,6 +892,7 @@ export class LiveEditor {
           { key: "Mod-Shift-m", run: v => !this.source && !v.state.readOnly && insertMath(v, true), preventDefault: true },
         ])),
         Prec.high(keymap.of([
+          { key: "Backspace", run: v => !this.source && !v.state.readOnly && eraseInk(v) },
           { key: "ArrowLeft", run: v => !this.source && !v.state.readOnly && step(-1)(v) },
           { key: "ArrowRight", run: v => !this.source && !v.state.readOnly && step(1)(v) },
           { key: "Backspace", run: v => !this.source && !v.state.readOnly && step(-1)(v) },
@@ -835,6 +902,7 @@ export class LiveEditor {
         history(),
         search({ top: true }),
         dollars,
+        besideInk,
         placeholder("Write here. $ for math, [[ to link a note, - [ ] for a task."),
         EditorView.lineWrapping,
         EditorState.tabSize.of(4),
@@ -843,6 +911,7 @@ export class LiveEditor {
           if (u.docChanged && !u.transactions.some(t => t.annotation(External))) {
             host.changed(u.state.doc.toString());
           }
+          host.drawn(u);
         }),
         EditorView.domEventHandlers({
           mousedown: (e, view) => this.#mouse(e, view),
@@ -856,6 +925,11 @@ export class LiveEditor {
   #mouse(e, view) {
     if (e.button > 1) {
       return false;
+    }
+    if (e.button == 0 && e.target.closest?.(".kd-ink") && !view.state.readOnly) {
+      e.preventDefault();
+      this.host.pen();
+      return true;
     }
     const math = e.target.closest?.(".kd-math");
     if (math && e.button == 0) {
@@ -881,6 +955,16 @@ export class LiveEditor {
 
   get value() {
     return this.view.state.doc.toString();
+  }
+
+  /** Everything scan() found in the note as it is now. */
+  get items() {
+    return this.view.state.field(live, false)?.items ?? scan(this.value);
+  }
+
+  /** A change that ink.mjs takes back by itself, so typing's undo skips it. */
+  splice(from, to, insert) {
+    this.view.dispatch({ changes: { from, to, insert }, annotations: Transaction.addToHistory.of(false), userEvent: "input.ink" });
   }
 
   get readOnly() {
@@ -943,6 +1027,23 @@ export class LiveEditor {
     } else {
       insertMath(this.view, big);
     }
+  }
+
+  /**
+   * Something in the note changed height by itself. The editor only looks when
+   * its whole box changes size, which a short note's doesn't.
+   */
+  resized(now = false) {
+    const { view } = this;
+    if (view.viewState) {
+      view.viewState.mustMeasureContent = true;
+    }
+    now ? view.measure?.() : view.requestMeasure();
+  }
+
+  /** The bundle doesn't hand out its undo command, but it does listen for this. */
+  history(what) {
+    this.view.contentDOM.dispatchEvent(new InputEvent("beforeinput", { inputType: `history${what}`, cancelable: true, bubbles: true }));
   }
 
   /** Scrolls to a heading by its words. */

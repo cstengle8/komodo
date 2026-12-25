@@ -308,11 +308,20 @@ export function render(text, host, depth = 0) {
     try {
       src = decodeURIComponent(target);
     } catch {}
+    if (!depth && host.ink?.(src)) {
+      const box = document.createElement("span");
+      box.className = "kd-ink";
+      box.dataset.target = src;
+      box.dataset.width = /(?:^|\|)(\d+)(?:x\d+)?$/.exec(s.dataset.label)?.[1] ?? "";
+      s.replaceWith(box);
+      continue;
+    }
     const url = host.picture(src);
     if (url) {
       const img = document.createElement("img");
       img.src = url;
       img.loading = "lazy";
+      img.dataset.target = target;
       const w = /(?:^|\|)(\d+)(?:x\d+)?$/.exec(s.dataset.label);
       if (w) {
         img.width = w[1];
