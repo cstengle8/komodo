@@ -1,5 +1,5 @@
 name: Build browser
-
+ 
 on:
   schedule:
     - cron: "23 5,17 * * *" # look for a new Firefox twice a day
@@ -11,20 +11,23 @@ on:
       attempt:
         description: Leave at 1
         default: "1"
-
+      fast:
+        description: 1 for the optimized kind, 0 for the plain kind
+        default: "1"
+ 
 permissions:
   contents: write
   issues: write
   actions: write
-
+ 
 concurrency:
   group: build
   cancel-in-progress: ${{ github.event_name == 'push' }}
-
+ 
 defaults:
   run:
     shell: bash
-
+ 
 jobs:
   check:
     runs-on: ubuntu-24.04
@@ -69,7 +72,7 @@ jobs:
           if [ "$NEWEST" -gt "$ESR_MAJOR" ] && [ -z "$(gh issue list --state all --limit 200 --json title --jq ".[] | select(.title == \"$title\") | .title")" ]; then
             bash scripts/alert.sh "$title" "You're on $ESR_MAJOR, which keeps getting security fixes for a few more months and then stops. Before that, change ESR_MAJOR in config.env to $NEWEST. The theme will probably need touching up, so try the build before sharing it."
           fi
-
+ 
   build:
     needs: check
     if: needs.check.outputs.build == 'true'
@@ -86,7 +89,7 @@ jobs:
       RELEASE: ${{ needs.check.outputs.release }}
       ATTEMPT: ${{ inputs.attempt || '1' }}
       SCCACHE_DIR: /home/runner/sccache
-      SCCACHE_CACHE_SIZE: 5G
+      SCCACHE_CACHE_SIZE: 7G
       SCCACHE_IDLE_TIMEOUT: "0"
       CARGO_INCREMENTAL: "0"
     steps:
@@ -113,10 +116,18 @@ jobs:
         run: git clone -q --depth 1 -b "$TAG" https://github.com/mozilla-firefox/firefox "$HOME/firefox"
       - name: Turn it into this browser
         run: /usr/bin/python3 repo/scripts/apply.py "$HOME/firefox" "$GITHUB_REPOSITORY"
+      # Mozilla's speed profile. It has a place of its own: in the compiler's cache
+      # it gets thrown out halfway through the build when that fills up.
+      - uses: actions/cache/restore@v4
+        id: profile
+        with:
+          path: /home/runner/profile
+          key: profile-${{ needs.check.outputs.version }}
       - name: Set up the compilers
+        id: setup
         env:
-          # The first try is the fast kind of browser. If that doesn't work out, the next is the plain kind.
-          FAST: ${{ (inputs.attempt || '1') == '1' && '1' || '' }}
+          # The fast kind of browser, unless that didn't work out in the try before this one.
+          FAST: ${{ (inputs.fast || '1') == '1' && '1' || '' }}
           SAFEBROWSING_KEY: ${{ secrets.SAFEBROWSING_KEY }}
         run: |
           cd "$HOME/firefox"
@@ -124,8 +135,12 @@ jobs:
           rust=$(/usr/bin/python3 "$GITHUB_WORKSPACE/repo/scripts/rust_version.py" taskcluster/kinds/toolchain/rust.yml)
           rustup toolchain install "$rust" --profile minimal --target x86_64-pc-windows-msvc
           rustup default "$rust"
-          bash "$GITHUB_WORKSPACE/repo/scripts/mozconfig.sh" > "$HOME/mozconfig"
+          rm -rf "$SCCACHE_DIR/komodo-profile" # where the profile used to be
+          SCCACHE_DIR="$HOME/profile" bash "$GITHUB_WORKSPACE/repo/scripts/mozconfig.sh" > "$HOME/mozconfig"
           echo "MOZCONFIG=$HOME/mozconfig" >> "$GITHUB_ENV"
+          if grep -q enable-profile-use "$HOME/mozconfig"; then
+            echo "profile=yes" >> "$GITHUB_OUTPUT"
+          fi
           export MOZCONFIG="$HOME/mozconfig"
           ./mach --no-interactive bootstrap --application-choice browser
           if ! ./mach configure; then
@@ -135,10 +150,19 @@ jobs:
             ./mach configure
           fi
           df -h /
+      - name: Keep the profile for next time
+        if: steps.profile.outputs.cache-hit != 'true' && steps.setup.outputs.profile == 'yes'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/profile
+          key: profile-${{ needs.check.outputs.version }}
       - name: Compile
         id: compile
         run: |
           cd "$HOME/firefox"
+          fast=0
+          ! grep -q enable-profile-use "$MOZCONFIG" || fast=1
+          echo "fast=$fast" >> "$GITHUB_OUTPUT"
           code=0
           timeout --signal=INT --kill-after=120 285m ./mach build || code=$?
           "$HOME/.mozbuild/sccache/sccache" --show-stats || true
@@ -147,7 +171,8 @@ jobs:
             echo "done=true" >> "$GITHUB_OUTPUT"
           elif [ "$code" = 124 ] || [ "$code" = 137 ]; then
             echo "Ran out of time. What finished is saved, so the next try starts further along."
-          elif [ "$ATTEMPT" = 1 ]; then
+          elif [ "$fast" = 1 ]; then
+            echo "fast=0" >> "$GITHUB_OUTPUT"
             echo "::warning::The optimized build failed (code $code). Starting over without the optimizations."
           else
             exit "$code"
@@ -163,11 +188,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$ATTEMPT" -ge 3 ]; then
-            echo "::error::Still not finished after 3 tries."
+          if [ "$ATTEMPT" -ge 4 ]; then
+            echo "::error::Still not finished after 4 tries."
             exit 1
           fi
-          gh workflow run build.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f attempt=$((ATTEMPT + 1))
+          gh workflow run build.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f attempt=$((ATTEMPT + 1)) -f fast=${{ steps.compile.outputs.fast }}
       - name: Package
         if: steps.compile.outputs.done == 'true'
         run: |
@@ -186,7 +211,7 @@ jobs:
           name: browser
           path: /home/runner/out
           retention-days: 7
-
+ 
   test:
     needs: [check, build]
     if: needs.build.outputs.done == 'true'
@@ -232,7 +257,7 @@ jobs:
           name: screenshots
           path: "*.png"
           if-no-files-found: ignore
-
+ 
   publish:
     needs: [check, build, test]
     runs-on: ubuntu-24.04
@@ -265,7 +290,7 @@ jobs:
           for n in $(gh issue list --state open --limit 100 --json number,title --jq '.[] | select(.title == "Browser build failed") | .number'); do
             gh issue close "$n" --comment "Fixed: $NAME $VERSION is out."
           done
-
+ 
   alert:
     needs: [check, build, test, publish]
     if: failure()
@@ -279,3 +304,4 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           bash scripts/alert.sh "Browser build failed" "The build for Firefox ${VERSION:-?} didn't make it ($RESULTS). Everyone keeps the version they have, which means no new security fixes until this is sorted. Log: $RUN"
+ 
