@@ -111,7 +111,7 @@ export class GraphView {
         add(`page:${page.key}`, "page", page.title, { key: page.key, site: page.site });
       }
       const web = u => {
-        const id = pages.length ? `page:${pageKey(u)}` : "";
+        const id = pages.length ? `page:${Sites.known(pageKey(u))}` : "";
         return nodes.has(id) ? id : null;
       };
       const tables = (await DB.exists()) ? await DB.list() : [];

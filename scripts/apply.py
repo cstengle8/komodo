@@ -232,7 +232,7 @@ def theme():
     line = '  ai: {\n    l10nId: "preferences-ai-controls-header3",\n'
     edit(prefs + "preferences.js", line, """  komodoShortcuts: {
     l10nId: "komodo-shortcuts-header",
-    groupIds: ["komodoKeysAnywhere", "komodoKeysPen", "komodoKeysNotes", "komodoKeysTables", "komodoKeysProjects", "komodoKeysGraph"],
+    groupIds: ["komodoKeysAnywhere", "komodoKeysVideo", "komodoKeysPen", "komodoKeysNotes", "komodoKeysTables", "komodoKeysPlotter", "komodoKeysProjects", "komodoKeysGraph"],
     module: "chrome://browser/content/preferences/config/komodo-shortcuts.mjs",
     iconSrc: "chrome://browser/skin/komodo/keyboard.svg",
     visible: () => true,
@@ -277,6 +277,16 @@ def sidebar():
     edit("browser/components/BrowserComponents.manifest", anchor, f"{anchor}category browser-before-ui-startup {module} Komodo.init\n")
     anchor = "category browser-idle-startup resource://gre/modules/RFPHelper.sys.mjs RFPHelper.init\n"
     edit("browser/components/BrowserComponents.manifest", anchor, f"{anchor}category browser-idle-startup {module} Komodo.idle\n")
+
+    # Pages that run in a note get a process of their own. Firefox lets the sidebar
+    # do that, but a tab only if it's on a short list. Worth trying, not worth
+    # stopping an update for: without it they say they only run in the sidebar.
+    frames = SRC / "dom/base/nsFrameLoader.cpp"
+    line = '            "about:addons"_ns,\n'
+    if frames.exists() and frames.read_text(encoding="utf-8").count(line) == 1:
+        edit("dom/base/nsFrameLoader.cpp", line, line + '            "about:komodo"_ns,\n')
+    else:
+        print("::warning::HTML pages in notes will only run in the sidebar: nsFrameLoader.cpp changed")
 
     # Its place in the sidebar and the View menu
     anchor = '    this.registerPrefSidebar(\n      "browser.ml.chat.enabled",\n'

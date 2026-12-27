@@ -14,3 +14,14 @@ export const PROJECTS = [
      wbs TEXT, is_group INTEGER, start TEXT, finish TEXT, slack REAL, critical INTEGER, ready INTEGER, done_all INTEGER, cost_all REAL, PRIMARY KEY (project, id))`,
   "CREATE TABLE IF NOT EXISTS _komodo_project_links (project INTEGER NOT NULL, task INTEGER NOT NULL, after INTEGER NOT NULL, type TEXT, lag REAL)",
 ];
+
+/** Columns that came later: [table, column, type]. Added to files from before. */
+export const LATER = [
+  ["_komodo_projects", "asof", "TEXT"], // work that isn't done starts here: a date, or auto for today
+  ["_komodo_projects", "planned", "TEXT"], // the day its dates were worked out
+  ["_komodo_project_tasks", "rule", "TEXT"], // what hold means, see RULES
+  ["_komodo_project_tasks", "began", "TEXT"],
+  ["_komodo_project_tasks", "ended", "TEXT"],
+  ["_komodo_project_tasks", "due", "TEXT"],
+  ["_komodo_project_tasks", "missed", "REAL"],
+];

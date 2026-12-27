@@ -8,11 +8,11 @@
  */
 
 import { KomodoTables } from "chrome://browser/content/komodo/KomodoTables.sys.mjs";
-import { plan, WEEK } from "chrome://browser/content/komodo/schedule.sys.mjs";
+import { plan, progress, WEEK } from "chrome://browser/content/komodo/schedule.sys.mjs";
 import { stamp } from "chrome://browser/content/komodo/KomodoVault.sys.mjs";
 
-const TASK = ["id", "pos", "level", "name", "dur", "hold", "done", "who", "cost", "notes", "shut", "base_start", "base_finish"];
-const FOUND = ["wbs", "is_group", "start", "finish", "slack", "critical", "ready", "done_all", "cost_all"];
+const TASK = ["id", "pos", "level", "name", "dur", "hold", "done", "who", "cost", "notes", "shut", "base_start", "base_finish", "rule", "began", "ended", "due"];
+const FOUND = ["wbs", "is_group", "start", "finish", "slack", "critical", "ready", "done_all", "cost_all", "missed"];
 const objects = (cols, rows) => rows.map(r => Object.fromEntries(cols.map((c, i) => [c, r[i]])));
 const now = () => {
   const { day, time } = stamp();
@@ -37,16 +37,29 @@ class Projects {
     }
   }
 
+  /** Projects whose unfinished work moves along with today get their dates once a day. */
+  async catchUp() {
+    if (!(await KomodoTables.exists())) {
+      return;
+    }
+    const { day } = stamp();
+    for (const [id] of await KomodoTables.rows("SELECT id FROM _komodo_projects WHERE asof = 'auto' AND coalesce(planned, '') < :day", { day })) {
+      const p = await this.load(id);
+      await this.save(p.project, p.tasks, null, true);
+    }
+  }
+
   async list() {
     if (!(await KomodoTables.exists())) {
       return [];
     }
+    await this.catchUp();
     const cols = ["id", "name", "start", "finish", "done", "tasks", "modified"];
     return objects(cols, await KomodoTables.rows(`SELECT ${cols.join(", ")} FROM _komodo_projects ORDER BY modified DESC, id DESC`));
   }
 
   async load(id) {
-    const pc = ["id", "name", "start", "week", "off", "notes"];
+    const pc = ["id", "name", "start", "week", "off", "notes", "asof"];
     const [p] = objects(pc, await KomodoTables.rows(`SELECT ${pc.join(", ")} FROM _komodo_projects WHERE id = :id`, { id }));
     if (!p) {
       return null;
@@ -56,6 +69,7 @@ class Projects {
     const tasks = rows.map(t => ({
       id: t.id, level: t.level, name: t.name ?? "", dur: Number(t.dur) || 0, from: t.hold, after: [], done: Number(t.done) || 0,
       who: t.who ?? "", cost: Number(t.cost) || 0, notes: t.notes ?? "", shut: !!t.shut, base: t.base_start && t.base_finish ? [t.base_start, t.base_finish] : null,
+      rule: t.rule, began: t.began, ended: t.ended, due: t.due,
     }));
     const byId = new Map(tasks.map(t => [t.id, t]));
     for (const [task, after, type, lag] of links) {
@@ -67,13 +81,15 @@ class Projects {
     };
   }
 
-  /** Writes a project as it is now. source: who changed it, so they don't hear their own echo. */
-  async save(project, tasks, source = null) {
-    const r = plan(project, tasks);
+  /** Writes a project as it is now. source: who changed it, so they don't hear their own echo. same: only the dates moved along. */
+  async save(project, tasks, source = null, same = false) {
+    const { day } = stamp();
+    const r = plan(project, tasks, day);
     const total = r.rows ? this.#total(tasks, r) : { done: 0, cost: 0 };
     const p = {
       name: project.name, start: project.start, week: project.week.join(""), off: project.off.join(", "), notes: project.notes,
-      finish: r.finish ?? null, done: total.done, tasks: r.rows ? [...r.rows.values()].filter(x => !x.group).length : tasks.length, cost: total.cost, modified: now(),
+      finish: r.finish ?? null, done: total.done, tasks: r.rows ? [...r.rows.values()].filter(x => !x.group).length : tasks.length, cost: total.cost, asof: project.asof ?? null, planned: day,
+      ...(same ? {} : { modified: now() }),
     };
     let { id } = project;
     await KomodoTables.change(async c => {
@@ -91,7 +107,7 @@ class Projects {
         const x = r.rows?.get(t.id);
         return {
           project: id, id: t.id, pos, level: t.level, name: t.name, dur: t.dur, hold: t.from, done: t.done, who: t.who, cost: t.cost, notes: t.notes, shut: t.shut ? 1 : 0,
-          base_start: t.base?.[0] ?? null, base_finish: t.base?.[1] ?? null,
+          base_start: t.base?.[0] ?? null, base_finish: t.base?.[1] ?? null, rule: t.rule ?? null, began: t.began ?? null, ended: t.ended ?? null, due: t.due ?? null, missed: x?.missed ?? null,
           wbs: x?.wbs ?? null, is_group: x?.group ? 1 : 0, start: x?.start ?? null, finish: x?.finish ?? null, slack: x?.slack ?? null, critical: x?.critical ? 1 : 0, ready: x?.ready ? 1 : 0,
           done_all: x ? Math.round(x.done) : t.done, cost_all: x?.cost ?? t.cost,
         };
@@ -140,7 +156,8 @@ class Projects {
     if (!t) {
       return false;
     }
-    t.done = on ? 100 : 0;
+    const { day } = stamp();
+    progress(t, plan(p.project, p.tasks, day).rows?.get(t.id), on ? 100 : 0, day);
     await this.save(p.project, p.tasks);
     return true;
   }

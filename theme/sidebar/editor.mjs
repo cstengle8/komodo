@@ -14,6 +14,8 @@
 
 import { drawMath, render } from "./markdown.mjs";
 import { h, toast } from "./ui.mjs";
+import { isPage, spot, tallOf, Viewers } from "./viewers.mjs";
+const { momentOf } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoVideo.sys.mjs");
 
 const CM = await import("resource://devtools/client/shared/sourceeditor/codemirror6/codemirror6.bundle.mjs");
 const { EditorView, Decoration, WidgetType, keymap, showTooltip, placeholder, drawSelection } = CM.codemirrorView;
@@ -74,7 +76,8 @@ export function scan(text) {
   }
   each(/^([ \t]*)(```+|~~~+)([^\n]*)\n(?:([\s\S]*?)\n)??[ \t]*\2[ \t]*(?=\n|$)/gm, (x, from, to) => {
     const sql = /^[ \t]*sql[ \t]+live\b/i.test(x[3]) && !x[1] ? (x[4] ?? "") : null;
-    items.push({ type: "fence", from, to, ...(sql == null ? {} : { live: true, sql }) });
+    const chart = /^[ \t]*(?:chart|plot)\b/i.test(x[3]) && !x[1];
+    items.push({ type: "fence", from, to, ...(chart ? { live: true, chart, sql: (/^[ \t]*plot/i.test(x[3]) ? "type: plot\n" : "") + (x[4] ?? "") } : sql == null ? {} : { live: true, sql }) });
     hide(from, to);
   });
   each(/(?<![\\$])\$\$(?!\$)((?:\\[\s\S]|[^$\\])+?)\$\$/g, (x, from, to) => {
@@ -114,8 +117,8 @@ export function scan(text) {
     const bar = x[2].indexOf("|");
     const target = bar < 0 ? x[2] : x[2].slice(0, bar);
     const label = bar < 0 ? "" : x[2].slice(bar + 1);
-    const ink = x[1] && /\.ink\.svg$/i.test(target) && !text.slice(lineStart(from), from).trim() && !text.slice(to, lineEnd(to)).trim();
-    items.push(x[1] ? { type: "picture", target, label, from, to, ...(ink ? { ink, lineFrom: lineStart(from), lineTo: lineEnd(to) } : {}) } : { type: "wiki", target, from, to, inner: bar < 0 ? [from + 2, to - 2] : [from + 3 + bar, to - 2] });
+    const ink = x[1] && /\.(?:ink\.svg|html?)$/i.test(target) && !text.slice(lineStart(from), from).trim() && !text.slice(to, lineEnd(to)).trim();
+    items.push(x[1] ? { type: "picture", target, label, from, to, ...(ink ? { [isPage(target) ? "page" : "ink"]: true, lineFrom: lineStart(from), lineTo: lineEnd(to) } : {}) } : { type: "wiki", target, from, to, inner: bar < 0 ? [from + 2, to - 2] : [from + 3 + bar, to - 2] });
     hide(from, to);
   });
   each(/(!?)\[([^\]\n]*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)(?:\s+"[^"\n]*")?\)/g, (x, from, to) => {
@@ -236,6 +239,26 @@ class InkWidget extends WidgetType {
   }
   ignoreEvent() {
     return false;
+  }
+}
+
+/** Room for a page that runs. viewers.mjs puts it there. */
+class PageWidget extends WidgetType {
+  constructor(rel, tall) {
+    super();
+    Object.assign(this, { rel, tall });
+  }
+  eq(o) {
+    return o.rel == this.rel && o.tall == this.tall;
+  }
+  toDOM() {
+    return h("div", { class: "kd-viewer-line" }, spot(this.rel, this.tall));
+  }
+  get estimatedHeight() {
+    return this.tall + 40;
+  }
+  ignoreEvent() {
+    return true;
   }
 }
 
@@ -453,18 +476,22 @@ function build(state, items, focus, field, host) {
         break;
       case "fence":
         if (i.live && !inside(i)) {
-          out.push(Decoration.replace({ widget: new Drawn(`l${i.sql}`, view => {
-            const e = h("div", { class: "page kd-live", title: "Click to change what it shows", data: { sql: i.sql } });
+          out.push(Decoration.replace({ widget: new Drawn(`${i.chart ? "c" : "l"}${i.sql}`, view => {
+            const e = h("div", { class: "page kd-live", ...(i.chart ? { data: { chart: i.sql } } : { title: "Click to change what it shows", data: { sql: i.sql } }) });
+            const inside = () => {
+              const at = view.state.doc.lineAt(view.posAtDOM(e));
+              view.dispatch({ selection: { anchor: Math.min(at.to + 1, view.state.doc.length) } });
+              view.focus();
+            };
+            e.addEventListener("komodo-text", inside);
             e.addEventListener("mousedown", ev => {
-              if (!ev.target.closest("a, input")) {
+              if (!i.chart && !ev.target.closest("a, input")) {
                 ev.preventDefault();
-                const at = view.state.doc.lineAt(view.posAtDOM(e));
-                view.dispatch({ selection: { anchor: Math.min(at.to + 1, view.state.doc.length) } });
-                view.focus();
+                inside();
               }
             });
             return host.live(e);
-          }, { inert: true, tall: host.liveHeight(i.sql) }), block: true }).range(i.from, i.to));
+          }, { inert: true, tall: host.liveHeight(i.sql, i.chart) }), block: true }).range(i.from, i.to));
           break;
         }
         lines(i.from, i.to, l => `kd-codeline${l.from <= i.from ? " first" : ""}${l.to >= i.to ? " last" : ""}`);
@@ -503,6 +530,15 @@ function build(state, items, focus, field, host) {
           }
           break;
         }
+        const run = i.page && host.viewer?.(decode(i.target));
+        if (run) {
+          if (inside(i)) {
+            cls(i.from, i.to, "kd-src");
+          } else {
+            out.push(Decoration.replace({ widget: new PageWidget(run, tallOf(i.label)), block: true }).range(i.lineFrom, i.lineTo));
+          }
+          break;
+        }
         const url = host.picture(decode(i.target));
         if (touch(i.from, i.to) || !url) {
           cls(i.from, i.to, url ? "kd-src" : "kd-link", url ? null : { "data-note": i.target });
@@ -518,7 +554,7 @@ function build(state, items, focus, field, host) {
         const data = i.type == "wiki" ? { "data-note": i.target } : { "data-url": i.url };
         const lost = i.type == "wiki" && !host.exists(i.target);
         const open = touch(i.from, i.to);
-        cls(open ? i.from : a, open ? i.to : b, `kd-link${lost ? " missing" : ""}${open ? " open" : ""}`, data);
+        cls(open ? i.from : a, open ? i.to : b, `kd-link${lost ? " missing" : ""}${open ? " open" : i.url && momentOf(i.url) ? " kd-time" : ""}`, data);
         if (!open && a < b) {
           hideMark(i.from, a);
           hideMark(b, i.to);
@@ -841,7 +877,7 @@ const dollars = EditorView.inputHandler.of((view, from, to, text) => {
   return true;
 });
 
-const inkLine = (state, line) => /^\s*!\[\[[^\]\n]+\.ink\.svg(\|[^\]\n]*)?\]\]\s*$/i.test(line.text) && state.field(live, false)?.items.some(i => i.ink && i.lineFrom == line.from);
+const inkLine = (state, line) => /^\s*!\[\[[^\]\n]+\.(?:ink\.svg|html?)(\|[^\]\n]*)?\]\]\s*$/i.test(line.text) && state.field(live, false)?.items.some(i => (i.ink || i.page) && i.lineFrom == line.from);
 
 /** A live table right before or after this spot. */
 const liveAt = (state, pos) => state.field(live, false)?.items.find(i => i.live && (i.from == pos || i.to == pos));
@@ -902,6 +938,13 @@ export class LiveEditor {
     this.source = source;
     this.view = new EditorView({ state: this.#state("", false) });
     this.dom = this.view.dom;
+    this.viewers = new Viewers({
+      scroller: this.view.scrollDOM,
+      spots: () => this.#spots(),
+      resize: (rel, nth, tall) => this.sizePage(rel, nth, tall),
+      remove: (rel, nth) => this.sizePage(rel, nth, null),
+      moved: () => this.resized(true),
+    });
   }
 
   #state(doc, readOnly) {
@@ -941,10 +984,15 @@ export class LiveEditor {
             host.changed(u.state.doc.toString());
           }
           host.drawn(u);
+          if (this.viewers && (u.docChanged || u.geometryChanged || u.viewportChanged || u.transactions.length)) {
+            this.viewers.place();
+            this.viewers.soon();
+          }
         }),
         EditorView.domEventHandlers({
           mousedown: (e, view) => this.#mouse(e, view),
           paste: e => host.paste(e),
+          drop: e => host.drop?.(e) ?? false,
           contextmenu: e => host.menu(e),
         }),
       ],
@@ -991,6 +1039,47 @@ export class LiveEditor {
     return this.view.state.field(live, false)?.items ?? scan(this.value);
   }
 
+  /** Pages that run in this note, with their place in it. */
+  #pages() {
+    return this.source ? [] : this.items.filter(i => i.page).map(i => ({ i, rel: this.host.viewer?.(decode(i.target)) })).filter(p => p.rel);
+  }
+
+  #spots() {
+    const pages = this.#pages();
+    if (!pages.length) {
+      return [];
+    }
+    const { view } = this;
+    const made = new Map([...view.contentDOM.querySelectorAll(".kd-viewer-line")].map(e => [view.posAtDOM(e), e.firstChild]));
+    const top = view.documentTop - view.scrollDOM.getBoundingClientRect().top + view.scrollDOM.scrollTop;
+    return pages.map(({ i, rel }) => {
+      const el = made.get(i.lineFrom) ?? null;
+      const { from, to } = view.viewport;
+      return { rel, el, tall: tallOf(i.label), top: el ? 0 : top + view.lineBlockAt(i.lineFrom).top + 6, hidden: !el && i.lineFrom >= from && i.lineTo <= to };
+    });
+  }
+
+  /** Writes how tall a page is into the note, or takes it out if tall is null. */
+  sizePage(rel, nth, tall) {
+    const i = this.#pages().filter(p => p.rel == rel)[nth]?.i;
+    if (!i || this.readOnly) {
+      return;
+    }
+    const { doc } = this.view.state;
+    this.view.dispatch({ changes: tall == null ? { from: i.lineFrom, to: Math.min(i.lineTo + 1, doc.length) } : { from: i.from, to: i.to, insert: `![[${i.target}|${tall}]]` }, userEvent: tall == null ? "delete" : "input" });
+  }
+
+  /** Puts something on a line of its own, with the cursor on the one after it. */
+  block(text) {
+    const { view } = this;
+    const line = view.state.doc.lineAt(view.state.selection.main.head);
+    const empty = !line.text.trim();
+    const from = empty ? line.from : line.to;
+    const insert = `${empty ? "" : "\n"}${text}\n`;
+    view.dispatch({ changes: { from, to: line.to, insert }, selection: { anchor: from + insert.length }, userEvent: "input", scrollIntoView: true });
+    view.focus();
+  }
+
   /** A change that ink.mjs takes back by itself, so typing's undo skips it. */
   splice(from, to, insert) {
     this.view.dispatch({ changes: { from, to, insert }, annotations: Transaction.addToHistory.of(false), userEvent: "input.ink" });
@@ -1002,6 +1091,7 @@ export class LiveEditor {
 
   /** A different note: fresh undo history, cursor at the top. */
   load(text, readOnly) {
+    this.viewers.clear();
     this.#fresh(text, readOnly);
     this.view.scrollDOM.scrollTop = 0;
   }
@@ -1038,6 +1128,26 @@ export class LiveEditor {
 
   insert(text) {
     this.view.dispatch(this.view.state.replaceSelection(text), { userEvent: "input", scrollIntoView: true });
+    this.view.focus();
+  }
+
+  /**
+   * A time in a video, as an item in a list: in the line you're on if that's
+   * empty, or else on a new one below it. A note that was only opened gets it at the end.
+   */
+  moment(text, picture = "") {
+    const { state } = this.view;
+    const { doc } = state;
+    const at = state.selection.main.head;
+    let line = doc.lineAt(at || doc.length);
+    // Not in the middle of an equation, a table or a block of code.
+    const block = this.items.find(i => i.from <= line.from && i.to >= line.to && i.from < i.to && doc.lineAt(i.from).number < doc.lineAt(i.to).number);
+    line = block ? doc.lineAt(block.to) : line;
+    const [, indent, mark] = /^(\s*)((?:[-*+]\s+)?)/.exec(line.text);
+    const empty = !block && !line.text.slice(indent.length + mark.length).trim();
+    const insert = `${empty ? "" : "\n"}${block ? "\n" : ""}${indent}${mark || "- "}${text} ${picture ? `\n![[${picture}|420]]\n` : ""}`;
+    const from = empty ? line.from : line.to;
+    this.view.dispatch({ changes: { from, to: line.to, insert }, selection: { anchor: from + insert.length }, userEvent: "input", scrollIntoView: true });
     this.view.focus();
   }
 

@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-/** Settings > Shortcuts: every key Komodo adds. The first two can be changed. */
+/** Settings > Shortcuts: every key Komodo adds. The ones that work anywhere can be changed. */
 
 import { Preferences } from "chrome://global/content/preferences/Preferences.mjs";
 import { SettingGroupManager } from "chrome://browser/content/preferences/config/SettingGroupManager.mjs";
@@ -16,6 +16,15 @@ const GROUPS = {
     keys: [
       { id: "key_komodo", what: "Open or close the Komodo sidebar" },
       { id: "key_komodoPen", what: "Pen on or off, on websites and in notes" },
+    ],
+  },
+  Video: {
+    keys: [
+      { id: "key_komodoTime", what: "Write the video’s time into your notes" },
+      { id: "key_komodoPlay", what: "Play or pause" },
+      { id: "key_komodoBack", what: "Skip back" },
+      { id: "key_komodoForward", what: "Skip forward" },
+      ["Click", "On a time in a note: back to that moment"],
     ],
   },
   Pen: {
@@ -57,10 +66,24 @@ const GROUPS = {
       ["Ctrl+Arrows", "Jump to the edge"],
       ["Ctrl+A", "Select everything"],
       ["Ctrl+C, Ctrl+V", "Copy and paste, also with Excel"],
+      ["=", "Start a formula, like =Qty*Price or =SUM(B1:B9)"],
+      ["Tab", "In a formula: take the first suggestion"],
+      ["F4", "In a formula: keep a cell fixed when copied ($)"],
+      ["Ctrl+D, Ctrl+R", "Fill down, fill right"],
       ["Delete", "Empty the cells"],
       ["Space", "Tick a box"],
       ["Ctrl+Z", "Undo"],
       ["Ctrl+Enter", "Run the SQL"],
+    ],
+  },
+  Plotter: {
+    keys: [
+      ["Enter", "New line"],
+      ["Up, Down", "Previous or next line"],
+      ["Wheel", "Zoom in and out"],
+      ["Shift+Wheel, Alt+Wheel", "Zoom only across, or only up"],
+      ["Arrows", "Move the plot, once you click it"],
+      ["+, −, 0", "Zoom in, zoom out, back to the start"],
     ],
   },
   Projects: {

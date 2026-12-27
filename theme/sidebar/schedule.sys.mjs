@@ -6,9 +6,12 @@
  * Works out a project's dates: the critical path method, with nothing in here
  * that knows about the browser.
  *
- * project: {start: "2027-01-04", week: [0,1,1,1,1,1,0] (from Sunday), off: ["2027-01-18", "2027-12-24..2028-01-01"]}
+ * project: {start: "2027-01-04", week: [0,1,1,1,1,1,0] (from Sunday), off: ["2027-01-18", "2027-12-24..2028-01-01"],
+ *           asof: work that isn't done can't be planned before this date; "auto" is today, null is off}
  * tasks, in order: {id, level, name, dur (working days, 0 is a milestone),
- *                   from: "start no earlier than" date or null,
+ *                   rule: one of RULES, and from: its date or null,
+ *                   began, ended: the real dates, once there are any,
+ *                   due: the deadline, which moves nothing but gets noticed,
  *                   after: [{id, type: "FS" | "SS" | "FF" | "SF", lag (working days)}],
  *                   done (0..100), cost, base: [start, finish] or null}
  * A task followed by deeper ones is a group, and gets everything from them.
@@ -23,6 +26,21 @@ export const addDays = (s, n) => iso(utc(s) + n * DAY);
 export const daysBetween = (a, b) => Math.round((utc(b) - utc(a)) / DAY);
 export const weekday = s => new Date(utc(s)).getUTCDay();
 export const WEEK = [0, 1, 1, 1, 1, 1, 0];
+
+/**
+ * What a task's date means. Links always win: a rule that can't be kept because
+ * of them is reported as broken instead of quietly starting something too early.
+ * min: holds the start (S) or finish (F) back until the date. max: has to be no later.
+ */
+export const RULES = {
+  snet: { min: "S", says: "Don't start before" },
+  mso: { min: "S", max: "S", says: "Must start on" },
+  mfo: { min: "F", max: "F", says: "Must finish on" },
+  snlt: { max: "S", says: "Start no later than" },
+  fnlt: { max: "F", says: "Finish no later than" },
+  fnet: { min: "F", says: "Don't finish before" },
+  alap: { says: "As late as possible" },
+};
 
 /** Turns "working day number n" into a date and back. Day 0 is the first working day from the start on. */
 export class Calendar {
@@ -91,11 +109,19 @@ export function groups(tasks) {
 }
 
 /**
- * Returns {rows: Map(id -> row), end, finish, cal} or {circle: [ids]}.
- * row: {group, depth, es, ef, ls, lf, slack, critical, start, finish, dur, done, cost, late, over, ready, wbs}
+ * Returns {rows: Map(id -> row), end, days, start, finish, cal, from} or {circle: [ids]}.
+ * row: {group, es, ef, ls, lf, slack (below 0: too late for a deadline), critical, start, finish, dur, done, cost,
+ *       late, behind (planned in the past and not done), over (days past the baseline), missed (days past the
+ *       deadline), broken (a rule that can't be kept), pushed (moved by asof), left (days of work left), mile (a milestone), ready, wbs}
  */
 export function plan(project, tasks, today = null) {
-  const cal = new Calendar(project);
+  // Day 0 is the project's start, or earlier if something really began before that.
+  const first = [project.start, ...tasks.flatMap(t => [t.began, t.ended])].filter(Boolean).sort()[0];
+  const cal = new Calendar({ ...project, start: first });
+  const base = cal.index(project.start);
+  const endOf = date => cal.index(addDays(date, 1)); // the moment that day is over
+  const asof = project.asof == "auto" ? today : project.asof;
+  const from = asof ? cal.index(asof) : 0;
   const n = tasks.length;
   const ends = groups(tasks);
   const at = new Map(tasks.map((t, i) => [t.id, i]));
@@ -148,34 +174,83 @@ export function plan(project, tasks, today = null) {
   }
 
   // A date on a group holds for everything in it.
-  const hold = new Array(n).fill(0);
+  const len = i => Math.max(0, tasks[i].dur);
+  const hold = new Array(n).fill(base); // no start before this
+  const late = new Array(n).fill(0); // no start before this, because of a finish rule
+  const cap = new Array(n).fill(Infinity); // no finish after this
+  // Groups only know "not before".
+  const ruleOf = i => (!tasks[i].from || (isGroup(i) && (tasks[i].rule ?? "snet") != "snet") ? {} : RULES[tasks[i].rule ?? "snet"]);
   tasks.forEach((t, i) => {
-    if (t.from) {
-      const d = cal.index(t.from);
-      for (let k = i; k < ends[i]; k++) {
-        hold[k] = Math.max(hold[k], d);
+    const rule = ruleOf(i);
+    for (let k = i; k < ends[i]; k++) {
+      if (rule.min == "S") {
+        hold[k] = Math.max(hold[k], cal.index(t.from));
+      } else if (rule.min == "F") {
+        late[k] = Math.max(late[k], endOf(t.from) - len(k));
+      }
+      if (rule.max) {
+        cap[k] = Math.min(cap[k], rule.max == "S" ? cal.index(t.from) + len(k) : endOf(t.from));
+      }
+      if (t.due) {
+        cap[k] = Math.min(cap[k], endOf(t.due));
       }
     }
   });
 
   const [es, ef, ls, lf] = [0, 0, 0, 0].map(() => new Array(n).fill(0));
-  const len = i => Math.max(0, tasks[i].dur);
+  const pushed = new Array(n).fill(false);
+  const started = i => !!tasks[i].began || tasks[i].done > 0;
   for (const i of order) {
-    let s = hold[i];
+    const t = tasks[i];
+    let s = Math.max(hold[i], late[i]);
     for (const { to: p, type, lag } of prev[i]) {
       s = Math.max(s, (type[0] == "F" ? ef[p] : es[p]) + lag - (type[1] == "F" ? len(i) : 0));
     }
+    // What really happened goes before what was planned.
+    if (t.began) {
+      s = cal.index(t.began);
+    } else if (!started(i) && s < from) {
+      s = from;
+      pushed[i] = true;
+    }
+    if (t.ended) {
+      ef[i] = Math.max(endOf(t.ended), 0);
+      es[i] = len(i) < EPS && !t.began ? ef[i] : Math.max(0, Math.min(s, t.began ? ef[i] : ef[i] - len(i)));
+      continue;
+    }
     es[i] = s;
     ef[i] = s + len(i);
+    // Begun but behind: the rest of the work can only be done from here on.
+    const did = (len(i) * t.done) / 100;
+    if (started(i) && t.done < 100 && s + did < from) {
+      ef[i] = from + len(i) - did;
+      pushed[i] = true;
+    }
   }
-  const end = Math.max(0, ...order.map(i => ef[i]));
+  const end = Math.max(base, ...order.map(i => ef[i]));
   for (const i of order.toReversed()) {
-    let f = end;
+    let f = Math.min(end, cap[i]);
     for (const { to: q, type, lag } of next[i]) {
-      f = Math.min(f, (type[1] == "F" ? lf[q] : ls[q]) - lag + (type[0] == "S" ? len(i) : 0));
+      if (tasks[q].ended || (tasks[q].began && type[1] == "S")) {
+        continue; // it didn't wait
+      }
+      f = Math.min(f, (type[1] == "F" ? lf[q] : ls[q]) - lag + (type[0] == "S" ? ef[i] - es[i] : 0));
     }
     lf[i] = f;
-    ls[i] = f - len(i);
+    ls[i] = f - (ef[i] - es[i]);
+  }
+  // As late as possible, without moving anything that comes after.
+  for (const i of order.toReversed()) {
+    if (tasks[i].rule == "alap" && !started(i) && !tasks[i].ended) {
+      let f = Math.min(end, cap[i]);
+      for (const { to: q, type, lag } of next[i]) {
+        f = Math.min(f, (type[1] == "F" ? ef[q] : es[q]) - lag + (type[0] == "S" ? len(i) : 0));
+      }
+      if (f - len(i) > es[i]) {
+        [es[i], ef[i]] = [f - len(i), f];
+        pushed[i] = false; // later than that anyway
+      }
+    }
   }
 
   // Groups, from the inside out.
@@ -203,18 +278,31 @@ export function plan(project, tasks, today = null) {
       r.start = firm.reduce((a, b) => (b.start < a ? b.start : a), firm[0].start);
       r.finish = firm.reduce((a, b) => (b.finish > a ? b.finish : a), firm[0].finish);
       r.ready = false;
+      r.behind = kids.some(k => list[k].behind);
+      r.pushed = kids.some(k => list[k].pushed);
     } else {
       const slack = ls[i] - es[i];
-      r = { group: false, es: es[i], ef: ef[i], ls: ls[i], lf: lf[i], slack: slack < EPS ? 0 : slack, dur: len(i), done: t.done, cost: t.cost || 0 };
-      r.critical = r.slack == 0 && t.done < 100;
+      r = { group: false, es: es[i], ef: ef[i], ls: ls[i], lf: lf[i], slack: Math.abs(slack) < EPS || (slack < 0 && t.done >= 100) ? 0 : slack, mile: len(i) < EPS, dur: ef[i] - es[i], done: t.done, cost: t.cost || 0 };
+      r.critical = r.slack <= 0 && t.done < 100;
       // A milestone right after something is reached the day that finishes.
-      const tail = r.dur < EPS && prev[i].length && Math.abs(r.es - Math.round(r.es)) < EPS && r.es > hold[i] - EPS && r.es > EPS && !(t.from && hold[i] >= r.es - EPS);
-      r.start = cal.date(tail ? r.es - 1 : r.es);
-      r.finish = r.dur < EPS ? r.start : cal.date(Math.max(r.es, Math.ceil(r.ef - EPS) - 1));
+      const held = Math.max(hold[i], pushed[i] ? from : 0);
+      const tail = r.mile && Math.abs(r.es - Math.round(r.es)) < EPS && r.es > EPS && !t.began && (!!t.ended || r.es > held + EPS);
+      r.start = t.began ?? cal.date(tail ? r.es - 1 : r.es);
+      r.finish = t.ended ?? (r.mile ? r.start : cal.date(Math.max(r.es, Math.ceil(r.ef - EPS) - 1)));
+      if (t.ended && r.start > r.finish) {
+        r.start = r.finish;
+      }
       r.edge = tail;
+      r.pushed = pushed[i];
+      r.left = len(i) * (1 - t.done / 100);
+      const now = today && t.done < 100 ? cal.index(today) : 0;
+      r.behind = started(i) ? r.es + len(i) - r.left < now - EPS && r.ef < now + r.left - EPS : r.es < now - EPS;
       r.ready = t.done < 100 && prev[i].every(({ to, type }) => type[0] == "S" || tasks[to].done >= 100);
       sum[i] = [r.dur, (r.dur * t.done) / 100];
     }
+    const rule = r.done >= 100 ? {} : ruleOf(i);
+    r.broken = rule.max && (rule.max == "S" ? r.start > cal.date(cal.index(t.from)) : r.finish > t.from) ? rule.says : null;
+    r.missed = t.due && r.finish > t.due ? Math.max(1, cal.index(r.finish) - cal.index(t.due)) : 0;
     r.late = !!today && r.done < 100 && r.finish < today;
     r.over = t.base && r.finish > t.base[1] ? cal.index(r.finish) - cal.index(t.base[1]) : 0;
     list[i] = r;
@@ -227,8 +315,36 @@ export function plan(project, tasks, today = null) {
     list[i].wbs = nums.slice(0, t.level + 1).map(x => x ?? 1).join(".");
     rows.set(t.id, list[i]);
   });
-  const finish = list.reduce((a, r) => (r.finish > a ? r.finish : a), cal.date(0));
-  return { rows, end, finish, cal, edges: next };
+  const finish = list.reduce((a, r) => (r.finish > a ? r.finish : a), cal.date(base));
+  const start = list.reduce((a, r) => (r.start < a ? r.start : a), n ? list[0].start : cal.date(base));
+  return { rows, end, days: n ? end - Math.min(...order.map(i => es[i])) : 0, start, finish, cal, edges: next, from };
+}
+
+/**
+ * Sets how much of a task is done, and with it when it really began and ended:
+ * as planned, but never in the future. row: how it's planned now.
+ */
+export function progress(t, row, done, today) {
+  const past = d => (d && d < today ? d : today);
+  t.done = done;
+  if (!done) {
+    t.began = t.ended = null;
+    return;
+  }
+  t.began ??= past(row?.start);
+  t.ended = done < 100 ? null : (t.ended ?? past(row?.finish));
+  if (t.ended && t.began > t.ended) {
+    t.began = t.ended;
+  }
+}
+
+/** How long a task has to be to take `shown` days on the chart, with what's left of it moved along. Null: more than that is gone already. */
+export function stretch(t, row, shown, from) {
+  if (!(t.began || t.done > 0) || t.done >= 100 || row.es + (shown * t.done) / 100 >= from - EPS) {
+    return shown;
+  }
+  const d = (row.es + shown - from) / (1 - t.done / 100);
+  return d > EPS ? Math.round(d * 1e9) / 1e9 : null;
 }
 
 /** One way round, to show what's wrong. */

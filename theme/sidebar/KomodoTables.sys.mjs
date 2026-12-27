@@ -16,9 +16,13 @@ import {
 } from "chrome://browser/content/komodo/KomodoVault.sys.mjs";
 
 import { MENTIONS, NoteIndex, OURS } from "chrome://browser/content/komodo/KomodoIndex.sys.mjs";
-import { PROJECTS } from "chrome://browser/content/komodo/schema.sys.mjs";
+import { LATER, PROJECTS } from "chrome://browser/content/komodo/schema.sys.mjs";
+import { CREATE as FORMULAS, Formulas, isFormula } from "chrome://browser/content/komodo/KomodoFormulas.sys.mjs";
+
 import { KomodoSites } from "chrome://browser/content/komodo/KomodoSites.sys.mjs";
 
+// Copying the file: 1,000 pages at a time, 1 ms between. It's 5 pages and 250 ms otherwise.
+const STEPS = [1000, 1];
 const HIDDEN = /^(sqlite_|_komodo)/i;
 export const TYPES = ["TEXT", "NUMBER", "DATE", "CHECKBOX"];
 
@@ -190,6 +194,7 @@ class Tables {
   #looked = 0;
   #asking = Promise.resolve();
   #mentioned = null; // which notes the tables mention
+  #formulas = new Formulas();
 
   constructor() {
     Sqlite.shutdown.addBlocker("Komodo: closing tables", async () => {
@@ -247,8 +252,14 @@ class Tables {
       }
     }
     await c.execute("CREATE TABLE IF NOT EXISTS _komodo_queries (name TEXT PRIMARY KEY, sql TEXT NOT NULL)");
+    await c.execute("CREATE TABLE IF NOT EXISTS _komodo_charts (name TEXT PRIMARY KEY, spec TEXT NOT NULL)");
+    await c.execute(FORMULAS);
     for (const sql of PROJECTS) {
       await c.execute(sql);
+    }
+    for (const [table, column, type] of LATER) {
+      const has = await c.execute(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = '${column}'`);
+      has.length || (await c.execute(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`));
     }
     return c;
   }
@@ -259,6 +270,8 @@ class Tables {
       await KomodoVault.scan(); // files other programs changed
       this.#looked = Date.now();
     }
+    const { KomodoProjects } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoProjects.sys.mjs");
+    await KomodoProjects.catchUp();
     await this.#notes.update(await this.conn(), KomodoVault, KomodoSites);
   }
 
@@ -280,7 +293,7 @@ class Tables {
       await IOUtils.makeDirectory(dir, { createAncestors: true });
       const file = PathUtils.join(dir, `tables ${day}.sqlite`);
       if (!(await IOUtils.exists(file))) {
-        await (await this.conn()).backup(file);
+        await (await this.conn()).backup(file, ...STEPS);
         const old = (await IOUtils.getChildren(dir)).filter(p => /tables \d{4}-\d\d-\d\d\.sqlite$/.test(p)).sort();
         for (const p of old.slice(0, -10)) {
           await IOUtils.remove(p);
@@ -292,7 +305,7 @@ class Tables {
   }
 
   /** Every change goes through here. `big` ones can be taken back as a whole. */
-  async change(fn, { big = false, what = "tables", transaction = true } = {}) {
+  async change(fn, { big = false, what = "tables", transaction = true, rows = null } = {}) {
     await this.#daily();
     const c = await this.conn();
     let snapshot = null;
@@ -300,10 +313,16 @@ class Tables {
       snapshot = PathUtils.join(komodoFolder(), "Backups", "before last change.sqlite");
       await IOUtils.makeDirectory(PathUtils.parent(snapshot), { createAncestors: true });
       await IOUtils.remove(snapshot, { ignoreAbsent: true });
-      await c.backup(snapshot);
+      await c.backup(snapshot, ...STEPS);
     }
     this.#snapshot = null;
-    const result = transaction ? await c.executeTransaction(() => fn(c)) : await fn(c);
+    const go = async () => {
+      const out = await fn(c);
+      // rows: what was changed, if it was only that.
+      what == "queries" || (await this.#formulas.after(c, rows).catch(e => console.error("Komodo: formulas", e)));
+      return out;
+    };
+    const result = transaction ? await c.executeTransaction(go) : await go();
     this.#snapshot = snapshot;
     this.#mentioned = null;
     if (big) {
@@ -327,6 +346,7 @@ class Tables {
     const old = await this.conn();
     await old.close();
     this.#conn = null;
+    this.#formulas = new Formulas();
     try {
       await IOUtils.copy(from, this.path);
     } finally {
@@ -334,6 +354,36 @@ class Tables {
     }
     this.tell("all");
     return true;
+  }
+
+  /** Formulas can be out of date: another program changed something, or it's another day. */
+  async #fresh() {
+    const c = await this.conn();
+    if (await this.#formulas.stale(c)) {
+      await c.executeTransaction(() => this.#formulas.after(c)).catch(e => console.error("Komodo: formulas", e));
+    }
+    return c;
+  }
+
+  /** The tables and columns that a formula can mention. */
+  async book(home) {
+    return this.#formulas.book(await this.conn(), home);
+  }
+
+  /** The formulas in these rows, see KomodoFormulas. */
+  async formulas(info, ids) {
+    return info.editable ? this.#formulas.shown(await this.conn(), info.name, ids) : { cells: new Map(), columns: new Map(), any: false };
+  }
+
+  /** One formula for a whole column, or none. row: the row number that it's written for. */
+  setColumn(info, col, text, row = 1) {
+    return this.change(async conn => {
+      const [n] = (await conn.execute(`SELECT count(*) FROM ${quote(info.name)}`)).map(r => r.getResultByIndex(0));
+      if (text && n > 100000) {
+        throw new Error("That's too many rows for a formula in each. A query in the SQL box can do it.");
+      }
+      await this.#formulas.column(conn, info.name, col, text, row);
+    }, { big: true });
   }
 
   // ---- What's in it ----
@@ -373,6 +423,7 @@ class Tables {
   }
 
   async page(info, { offset = 0, limit = 200, sort = null, desc = false, filter = "" } = {}) {
+    offset || (await this.#fresh());
     const cols = info.cols.map(c => quote(c.name));
     const params = { limit, offset };
     let where = "";
@@ -399,7 +450,16 @@ class Tables {
       delete params.offset;
       [[total]] = await this.rows(`SELECT count(*) ${from}`, Object.keys(params).length ? params : null);
     }
-    return { rows: rows.map(([rid, ...cells]) => ({ id: rid, cells })), total };
+    const f = rows.length ? await this.formulas(info, rows.map(r => r[0])) : null;
+    // Row numbers go with the row, so that they're right in a formula when it's sorted.
+    let nth = null;
+    if (info.editable && (sort || filter.trim()) && rows.length) {
+      const from2 = await this.rows(`SELECT _rowid_ FROM ${quote(info.name)} ORDER BY _rowid_`);
+      const want = new Set(rows.map(r => r[0]));
+      nth = new Map();
+      from2.forEach(([id], i) => want.has(id) && nth.set(id, i + 1));
+    }
+    return { rows: rows.map(([rid, ...cells], i) => ({ id: rid, cells, n: nth?.get(rid) ?? offset + i + 1, f: f?.cells.get(rid) ?? null })), total, columns: f?.columns ?? new Map(), any: !!f?.any };
   }
 
   // ---- Changes ----
@@ -427,22 +487,33 @@ class Tables {
 
   /**
    * cells: [{id, row, col, value}], all or nothing. Without an id a row is added
-   * for each `row`; returns a Map from `row` to its new id.
+   * for each `row`; returns a Map from `row` to its new id. A value like =A1*2
+   * is a formula. exact: a value to put back just as it was.
    */
   setCells(info, cells) {
+    const rows = { table: info.name, ids: [] };
     return this.change(async conn => {
       const added = new Map();
-      for (const { id, row, col, value } of cells) {
+      const formulas = [];
+      for (let { id, row, col, value, exact } of cells) {
         const c = info.cols.find(x => x.name == col);
         let rid = id ?? added.get(row);
         if (rid == null) {
           rid = await this.#insert(conn, info);
           added.set(row, rid);
         }
-        await conn.executeCached(`UPDATE ${quote(info.name)} SET ${quote(col)} = :v WHERE _rowid_ = :id`, { v: this.coerce(value, c.type), id: rid });
+        rows.ids.push(rid);
+        const plain = exact || !isFormula(value);
+        formulas.push({ id: rid, col, value: plain && isFormula(value) ? `'${value}` : value });
+        if (plain) {
+          // '=5 is the text =5, like in other spreadsheets.
+          value = !exact && typeof value == "string" && value.startsWith("'=") ? value.slice(1) : value;
+          await conn.executeCached(`UPDATE ${quote(info.name)} SET ${quote(col)} = :v WHERE _rowid_ = :id`, { v: exact ? value : this.coerce(value, c.type), id: rid });
+        }
       }
+      await this.#formulas.set(conn, info.name, formulas);
       return added;
-    });
+    }, { rows });
   }
 
   async #insert(conn, info) {
@@ -505,13 +576,19 @@ class Tables {
   async rename(name, to) {
     const n = this.#name(to, (await this.#taken()).filter(t => t.toLowerCase() != name.toLowerCase()));
     if (n != name) {
-      await this.change(conn => conn.execute(`ALTER TABLE ${quote(name)} RENAME TO ${quote(n)}`), { big: true });
+      await this.change(async conn => {
+        await conn.execute(`ALTER TABLE ${quote(name)} RENAME TO ${quote(n)}`);
+        await this.#formulas.renamed(conn, name, null, n);
+      }, { big: true });
     }
     return n;
   }
 
   drop({ name, view }) {
-    return this.change(conn => conn.execute(`DROP ${view ? "VIEW" : "TABLE"} ${quote(name)}`), { big: true });
+    return this.change(async conn => {
+      await conn.execute(`DROP ${view ? "VIEW" : "TABLE"} ${quote(name)}`);
+      view || (await this.#formulas.renamed(conn, name, null, null));
+    }, { big: true });
   }
 
   addColumn(info, name, type) {
@@ -521,11 +598,17 @@ class Tables {
 
   renameColumn(info, from, to) {
     const n = this.#name(to, info.cols.map(c => c.name).filter(c => c != from));
-    return this.change(conn => conn.execute(`ALTER TABLE ${quote(info.name)} RENAME COLUMN ${quote(from)} TO ${quote(n)}`), { big: true });
+    return this.change(async conn => {
+      await conn.execute(`ALTER TABLE ${quote(info.name)} RENAME COLUMN ${quote(from)} TO ${quote(n)}`);
+      await this.#formulas.renamed(conn, info.name, from, n);
+    }, { big: true });
   }
 
   dropColumn(info, name) {
-    return this.change(conn => conn.execute(`ALTER TABLE ${quote(info.name)} DROP COLUMN ${quote(name)}`), { big: true });
+    return this.change(async conn => {
+      await conn.execute(`ALTER TABLE ${quote(info.name)} DROP COLUMN ${quote(name)}`);
+      await this.#formulas.renamed(conn, info.name, name, null);
+    }, { big: true });
   }
 
   async importCSV(name, text) {
@@ -564,6 +647,7 @@ class Tables {
   }
 
   async exportCSV(info) {
+    await this.#fresh();
     const cols = info.cols.map(c => c.name);
     return toCSV(cols, await this.rows(`SELECT ${cols.map(quote).join(", ")} FROM ${quote(info.name)}`));
   }
@@ -614,12 +698,13 @@ class Tables {
       await this.indexNotes();
     }
     const c = await this.conn();
-    let slow = false;
+    let slow = false; // the clock runs while it waits for its turn, too
     const timer = setTimeout(() => {
       slow = true;
       c.interrupt();
     }, 6000);
     try {
+      await this.#fresh();
       const r = await this.#query(c, statements[0], max);
       if (slow) {
         throw new Error("interrupted");
@@ -655,6 +740,7 @@ class Tables {
       }
     };
     const go = async c => {
+      const packing = statements.some(s => s.words[0] == "VACUUM") ? await this.#formulas.identities(c) : null;
       const [[before]] = await this.rows("SELECT total_changes()");
       for (const [i, s] of statements.entries()) {
         try {
@@ -662,6 +748,7 @@ class Tables {
             last = await this.#query(c, s, max);
           } else {
             await c.execute(s.sql);
+            await this.#told(c, s.sql);
           }
           check();
         } catch (e) {
@@ -670,6 +757,7 @@ class Tables {
         }
       }
       const [[after]] = await this.rows("SELECT total_changes()");
+      packing?.size && (await this.#formulas.packed(c, packing));
       return after - before;
     };
     let changed = 0;
@@ -677,9 +765,19 @@ class Tables {
     if (writes) {
       changed = await this.change(go, { big: true, what: "all", transaction: !statements.some(alone) });
     } else {
-      await go(await this.conn());
+      await go(await this.#fresh());
     }
     return { ...last, changed, writes, count: statements.length, ms: Date.now() - started };
+  }
+
+  /** Renaming with SQL keeps formulas right as well. */
+  async #told(c, sql) {
+    const NAME = '("(?:[^"]|"")+"|`[^`]+`|\\[[^\\]]+\\]|[\\w$]+)';
+    const bare = n => (/^["`[]/.test(n) ? n.slice(1, -1).replaceAll('""', '"') : n);
+    const m = new RegExp(`^\\s*ALTER\\s+TABLE\\s+(?:main\\.)?${NAME}\\s+RENAME\\s+(?:TO\\s+${NAME}|(?:COLUMN\\s+)?${NAME}\\s+TO\\s+${NAME})`, "i").exec(sql);
+    if (m) {
+      await (m[2] ? this.#formulas.renamed(c, bare(m[1]), null, bare(m[2])) : this.#formulas.renamed(c, bare(m[1]), bare(m[3]), bare(m[4])));
+    }
   }
 
   /** One at a time: they share the view that column names are read from. */
@@ -726,6 +824,19 @@ class Tables {
 
   saveQuery(name, sql) {
     return this.change(c => c.execute("INSERT OR REPLACE INTO _komodo_queries VALUES (:name, :sql)", { name: name.trim(), sql }), { what: "queries" });
+  }
+
+  /** Charts are kept the way they're written in notes. */
+  async charts() {
+    return (await this.exists()) ? this.rows("SELECT name, spec FROM _komodo_charts ORDER BY name COLLATE NOCASE") : [];
+  }
+
+  saveChart(name, spec) {
+    return this.change(c => c.execute("INSERT OR REPLACE INTO _komodo_charts VALUES (:name, :spec)", { name, spec }), { what: "queries" });
+  }
+
+  deleteChart(name) {
+    return this.change(c => c.execute("DELETE FROM _komodo_charts WHERE name = :name", { name }), { what: "queries" });
   }
 
   deleteQuery(name) {

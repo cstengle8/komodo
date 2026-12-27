@@ -4,6 +4,7 @@
 
 /** Small shared pieces: elements, icons, menus, dialogs and toasts. */
 
+const { isMedia, KomodoVideo, momentOf } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoVideo.sys.mjs");
 const { ICONS } = ChromeUtils.importESModule("chrome://browser/content/komodo/icons.sys.mjs");
 
 export function h(tag, props = {}, ...children) {
@@ -58,7 +59,7 @@ export function menu(anchor, items, at = null) {
     list.append(
       it
         ? h("button", { type: "button", role: "menuitem", class: it.danger ? "danger" : null, "aria-checked": it.checked == null ? null : String(it.checked),
-            onclick: () => { closeMenu(); it.run(); } }, it.label, it.checked && h("span", { class: "check" }, "✓"))
+            onclick: () => { closeMenu(); it.run(); } }, it.swatch && h("i", { class: "swatch", style: `background: ${it.swatch}` }), it.label, it.checked && h("span", { class: "check" }, "✓"))
         : h("hr")
     );
   }
@@ -90,7 +91,7 @@ addEventListener("blur", closeMenu);
  * ask({title, text, fields: [{name, label, value, type, options, placeholder}], ok, danger})
  * resolves to the values, or null when cancelled. check(values) may throw.
  */
-export function ask({ title, text, fields = [], ok = "OK", danger = false, check = null }) {
+export function ask({ title, text, fields = [], ok = "OK", danger = false, wide = false, pairs = false, check = null }) {
   return new Promise(resolve => {
     const inputs = {};
     const error = h("p", { class: "error", role: "alert" });
@@ -102,16 +103,26 @@ export function ask({ title, text, fields = [], ok = "OK", danger = false, check
         input = h("input", { type: "checkbox", checked: !!f.value });
         inputs[f.name] = input;
         return h("label", { class: "tick" }, input, f.label);
+      } else if (f.type == "pick") {
+        // One that's there, or a new one.
+        const own = h("input", { type: "text", placeholder: f.placeholder, "aria-label": f.fresh, hidden: true });
+        const list = h("select", { onchange: () => { own.hidden = list.value != "\n"; own.hidden || own.focus(); } }, [...f.options, ["\n", f.fresh]].map(([v, l]) => h("option", { value: v, selected: v == f.value }, l)));
+        const box = h("label", { class: f.full ? "full" : "" }, f.label, list, own);
+        inputs[f.name] = { get value() { return list.value == "\n" ? own.value : list.value; }, set value(v) { list.value = v; } };
+        list.dataset.name = f.name;
+        return box;
       } else {
         input = h("input", { type: "text", value: f.value ?? "", placeholder: f.placeholder });
       }
       inputs[f.name] = input;
-      return h("label", {}, f.label, input);
+      input.dataset.name = f.name;
+      const chips = f.chips?.length ? h("span", { class: "chips" }, "or", f.chips.map(c => h("button", { type: "button", onclick: () => Object.entries(c.set).forEach(([k, v]) => inputs[k] && (inputs[k].value = v)) }, c.label))) : null;
+      return h("label", { class: f.full ? "full" : "" }, f.label, input, chips);
     });
     const values = () => Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, i.type == "checkbox" ? i.checked : i.value]));
     let result = null;
     const dialog = h(
-      "dialog", {},
+      "dialog", { class: `${wide ? "two" : ""}${pairs ? " pairs" : ""}` },
       h("form", {
         onsubmit: async e => {
           e.preventDefault();
@@ -166,11 +177,28 @@ export const fail = e => {
 
 export const topWindow = () => window.browsingContext.topChromeWindow;
 
+const PDF = /^file:\/\/\/[^?#]+\.pdf(#.*)?$/i;
+
+/** The only files on this computer that a link in a note opens. */
+export const opens = url => PDF.test(url) || isMedia(url);
+
 export function openLink(url, event) {
+  const back = event && (event.button == 1 || event.ctrlKey || event.metaKey);
+  if (momentOf(url)) {
+    KomodoVideo.jump(topWindow(), url, back ? "tabshifted" : "tab").catch(fail);
+    return;
+  }
+  if (isMedia(url)) {
+    topWindow().openTrustedLinkIn(url, back ? "tabshifted" : "tab");
+    return;
+  }
+  if (PDF.test(url)) {
+    ChromeUtils.importESModule("chrome://browser/content/komodo/Komodo.sys.mjs").Komodo.openPdf(topWindow(), url, back ? "tabshifted" : "tab");
+    return;
+  }
   if (!/^(https?|mailto):/i.test(url)) {
     return;
   }
-  const back = event && (event.button == 1 || event.ctrlKey || event.metaKey);
   topWindow().openWebLinkIn(url, back ? "tabshifted" : "tab", {});
 }
 

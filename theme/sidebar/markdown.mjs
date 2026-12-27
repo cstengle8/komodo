@@ -11,6 +11,10 @@
  * and only pictures from the notes folder are loaded.
  */
 
+import { isPage, spot, tallOf } from "./viewers.mjs";
+
+const { momentOf } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoVideo.sys.mjs");
+
 const md = window.markdownit({ html: false, linkify: true, breaks: true });
 md.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
 
@@ -170,9 +174,11 @@ R.image = (ts, i) => `<span class="picture" data-src="${esc(ts[i].attrGet("src")
 
 const fence = R.fence;
 R.fence = (ts, i, ...rest) =>
+  /^\s*plot\b/i.test(ts[i].info) ? `<div class="kd-live" data-chart="${esc(`type: plot\n${ts[i].content.replace(/\n$/, "")}`)}"></div>` :
+  /^\s*chart\b/i.test(ts[i].info) ? `<div class="kd-live" data-chart="${esc(ts[i].content.replace(/\n$/, ""))}"></div>` :
   /^\s*sql\s+live\b/i.test(ts[i].info) ? `<div class="kd-live" data-sql="${esc(ts[i].content.replace(/\n$/, ""))}"></div>` : fence(ts, i, ...rest);
 
-const OK_ATTRS = new Set(["data-sql", "class", "start", "data-line", "data-tex", "data-note", "data-label", "data-tag", "data-src"]);
+const OK_ATTRS = new Set(["data-sql", "data-chart", "class", "start", "data-line", "data-tex", "data-note", "data-label", "data-tag", "data-src"]);
 const OK_TAGS = new Set("a,p,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote,pre,code,em,strong,s,del,mark,hr,br,table,thead,tbody,tr,th,td,span,div".split(","));
 
 /** Copies a parsed tree, letting only known-harmless parts through. */
@@ -307,6 +313,7 @@ export function render(text, host, depth = 0) {
       a.title = "This note doesn't exist yet. Click to make it.";
     } else if (a.dataset.url) {
       a.title = a.dataset.url;
+      momentOf(a.dataset.url) && a.classList.add("kd-time");
     }
   }
   for (const s of out.querySelectorAll(".picture, .embed")) {
@@ -321,6 +328,11 @@ export function render(text, host, depth = 0) {
       box.dataset.target = src;
       box.dataset.width = /(?:^|\|)(\d+)(?:x\d+)?$/.exec(s.dataset.label)?.[1] ?? "";
       s.replaceWith(box);
+      continue;
+    }
+    const run = isPage(src.split("|")[0]) && host.viewer?.(src);
+    if (run) {
+      s.replaceWith(spot(run, tallOf(s.dataset.label), src));
       continue;
     }
     const url = host.picture(src);

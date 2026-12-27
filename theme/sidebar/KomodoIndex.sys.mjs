@@ -7,10 +7,13 @@
  * them and kept in memory next to the tables, so SQL can ask about notes.
  */
 
+import { COLORS } from "chrome://browser/content/komodo/KomodoInk.sys.mjs";
+import { label } from "chrome://browser/content/komodo/KomodoSites.sys.mjs";
+
 const FENCES = /^(```|~~~)[\s\S]*?^\1|`[^`\n]+`/gm;
 const TASK = /^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[([ xX])\]\s+(.*\S)/;
 const DUE = /(?:📅|⏳|\bdue:?|@)\s*(\d{4}-\d\d-\d\d)(?:[ T](\d\d:\d\d))?/iu;
-const LIVE = /^(`{3,}|~{3,})\s*sql\s+live\b[^\n]*\n([\s\S]*?)^\1/gim;
+const LIVE = /^(`{3,}|~{3,})\s*(?:sql\s+live|chart|plot)\b[^\n]*\n([\s\S]*?)^\1/gim;
 
 /** The --- properties --- at the top, as [[key, value], ...]. */
 function properties(text) {
@@ -54,7 +57,7 @@ export function parseNote(text) {
     tags: tags.filter(t => !seen.has(t.toLowerCase()) && seen.add(t.toLowerCase())),
     tasks,
     props,
-    urls: [...bare.matchAll(/\bhttps?:\/\/[^\s<>"')\]]+/g)].map(m => m[0]),
+    urls: [...bare.matchAll(/\b(?:https?|file):\/\/[^\s<>"')\]]+/g)].map(m => m[0]),
     words: (bare.match(/[\p{L}\p{N}]+(?:['’.-][\p{L}\p{N}]+)*/gu) ?? []).length,
     live: [...text.matchAll(LIVE)].map(m => m[2]),
   };
@@ -73,6 +76,7 @@ const STORE = {
   _komodo_tasks: "path, note, line, task, done, due",
   _komodo_props: "path, note, name, value",
   _komodo_pages: "path, page, site, tags, marks, marked, typed, url, modified",
+  _komodo_marks: "path, page, site, number, words, kind, color, url",
 };
 const TICK = "'t:' || done || ':' || line || ':' || path";
 export const VIEWS = {
@@ -84,9 +88,10 @@ export const VIEWS = {
   note_tasks: `SELECT ${TICK} AS tick, task, due, note, done, path, line FROM temp._komodo_tasks`,
   note_props: "SELECT note, name, value, path FROM temp._komodo_props",
   pages: "SELECT page, site, tags, marks, marked, typed, url, modified FROM temp._komodo_pages",
+  page_marks: "SELECT page, number AS pdf_page, words, kind, color, site, url FROM temp._komodo_marks",
   projects: "SELECT name AS project, start, finish, done, tasks, cost, modified FROM main._komodo_projects",
   project_tasks: `SELECT 'p:' || (t.done >= 100) || ':' || t.id || ':' || t.project AS tick, p.name AS project, t.wbs, t.name AS task, t.start, t.finish, t.dur AS days, t.done_all AS done,
-      t.who, t.cost_all AS cost, t.slack, t.critical, t.ready, t.is_group
+      t.who, t.cost_all AS cost, t.slack, t.critical, t.ready, t.is_group, t.began, t.ended, t.due AS deadline, t.missed
     FROM main._komodo_project_tasks t JOIN main._komodo_projects p ON p.id = t.project ORDER BY p.id, t.pos`,
   todo: `SELECT ${TICK} AS tick, task AS what, due, note, 'task' AS kind FROM temp._komodo_tasks WHERE NOT done
     UNION ALL SELECT 'r:0:' || id, title, due, CASE WHEN link GLOB '[[][[]*]]' THEN substr(link, 3, length(link) - 4) END, 'reminder'
@@ -162,6 +167,7 @@ export class NoteIndex {
     const [path, url] = [`site:${page.key}`, page.key];
     return {
       _komodo_pages: [[path, page.title, page.site, tags.join(", "), page.marks.length, words.join("; "), page.note.trim(), url, when]],
+      _komodo_marks: page.marks.map(m => [path, page.title, page.site, m.page ?? null, label(m), m.strokes[0].t == "hi" ? "highlight" : m.mode == "pin" || m.mode == "side" ? "writing" : m.mode == "page" ? "drawing" : "pen", COLORS[m.strokes[0].c].name.toLowerCase(), url]),
       _komodo_tags: tags.map(t => [path, url, t]),
       _komodo_tasks: tasks.map(t => [path, url, t.line, plainTask(t.text), t.done ? 1 : 0, t.due]),
     };

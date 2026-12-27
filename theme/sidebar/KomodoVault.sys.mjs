@@ -16,6 +16,7 @@ const SAVE_AFTER = 700;
 const MAX_FILES = 20000;
 const MAX_DEPTH = 12;
 const BIG = 2 * 1024 * 1024;
+const PAGES = /\.html?$/i; // ones that run inside a note
 const PICTURES = /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i;
 const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)$/i;
 
@@ -162,7 +163,7 @@ class Vault {
             if (depth < MAX_DEPTH) {
               await walk(path, r, depth + 1);
             }
-          } else if (/\.md$/i.test(name) || PICTURES.test(name)) {
+          } else if (/\.md$/i.test(name) || PICTURES.test(name) || PAGES.test(name)) {
             files.set(r, {
               rel: r,
               title: titleOf(r),
@@ -655,14 +656,41 @@ class Vault {
     }
   }
 
-  async addPicture(bytes, ext, from) {
+  async addPicture(bytes, ext, from, name = "Pasted") {
     const s = stamp();
     const dir = this.#pictures();
-    const rel = await this.#free(dir, `Pasted ${s.day} ${s.file}`, `.${ext}`);
+    const rel = await this.#free(dir, `${name} ${s.day} ${s.file}`, `.${ext}`);
     await IOUtils.makeDirectory(PathUtils.parent(this.path(rel)), { createAncestors: true });
     await IOUtils.write(this.path(rel), bytes, { mode: "create" });
     await this.scan();
     return rel.slice(rel.lastIndexOf("/") + 1);
+  }
+
+  /** A file that's in the folder: {rel, title, dir, mtime, size}. */
+  info(rel) {
+    return this.#files.get(rel) ?? null;
+  }
+
+  /** A web page to run in a note. others: [[path from the page, where it is now], ...] */
+  async addPage(title, bytes, from, others = []) {
+    title = title.replace(/[[\]#^|]/g, " ").replace(/\s+/g, " ").trim() || "Page";
+    let dir = this.#pictures();
+    if (others.length) {
+      // Its files keep their names, so they get a folder to themselves.
+      const at = await this.#free(dir, title, "");
+      dir = at;
+    }
+    const rel = await this.#free(dir, title, ".html");
+    await IOUtils.makeDirectory(PathUtils.parent(this.path(rel)), { createAncestors: true });
+    for (const [name, file] of others) {
+      const to = this.path(`${dir}/${name}`);
+      await IOUtils.makeDirectory(PathUtils.parent(to), { createAncestors: true });
+      await IOUtils.copy(file, to);
+    }
+    await IOUtils.write(this.path(rel), bytes, { mode: "create" });
+    await this.scan();
+    const name = rel.slice(rel.lastIndexOf("/") + 1);
+    return { rel, insert: this.resolve(name, from) == rel ? name : rel };
   }
 
   // ---- Search, tags, backlinks ----

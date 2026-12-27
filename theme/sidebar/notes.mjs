@@ -5,10 +5,13 @@
 const { KomodoVault: Vault, safeName, stamp } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoVault.sys.mjs");
 const { KomodoSites: Sites } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoSites.sys.mjs");
 const { Komodo } = ChromeUtils.importESModule("chrome://browser/content/komodo/Komodo.sys.mjs");
-import { ask, button, debounce, fail, h, icon, menu, openLink, pickFile, plain, toast } from "./ui.mjs";
+import { ask, button, debounce, fail, h, icon, menu, openLink, opens, pickFile, plain, toast, topWindow } from "./ui.mjs";
 import { render } from "./markdown.mjs";
 import { Pen } from "./ink.mjs";
 import { height, live, starters } from "./live.mjs";
+import { citeInNote, references } from "./papers.mjs";
+import { VideoBar, written } from "./video.mjs";
+import { addPage, dropped, isPage, pastedPage, resize, Viewers } from "./viewers.mjs";
 const { KomodoReminders, when } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoReminders.sys.mjs");
 const { KomodoTables } = ChromeUtils.importESModule("chrome://browser/content/komodo/KomodoTables.sys.mjs");
 
@@ -77,7 +80,23 @@ export class NotesView {
         this.sum,
         this.flip,
         button("more", "More", e => this.noteMenu(e.currentTarget))),
-      this.body, this.about, this.refs);
+      (this.video = new VideoBar(() => this.editing && this.main.isConnected)).el, this.body, this.about, this.refs);
+    // Pages that run in the note while you're reading it.
+    this.viewers = new Viewers({
+      scroller: this.scroll,
+      spots: () => [...this.page.querySelectorAll(".kd-viewer")].map(el => ({ el, rel: el.dataset.rel, tall: Number(el.dataset.tall), nested: !!el.closest(".embedded") })),
+      resize: (rel, nth, tall) => {
+        this.ed.sizePage(rel, nth, tall);
+        const el = [...this.page.querySelectorAll(".kd-viewer")].filter(e => e.dataset.rel == rel)[nth];
+        el && resize(el, tall);
+        this.viewers.place();
+      },
+      remove: (rel, nth) => {
+        this.ed.sizePage(rel, nth, null);
+        this.draw();
+      },
+    });
+    new ResizeObserver(() => this.viewers.place()).observe(this.page);
     this.pen = new Pen(this);
     this.empty = h("section", { class: "main blank" }, h("p", {}, "Pick a note, or press Ctrl+N for a new one."));
     this.el = h("div", { class: "split notes" }, this.side, this.empty);
@@ -102,6 +121,8 @@ export class NotesView {
   }
 
   shown() {
+    this.video.look();
+    this.rel && this.ed && this.placeViewers();
     if (this.main.isConnected && this.editing) {
       this.ed.focus();
     } else if (!this.rel) {
@@ -126,6 +147,7 @@ export class NotesView {
         this.close();
       }
       this.list();
+      this.rel && this.ed && this.placeViewers();
     } else if (e.type == "ink") {
       this.pen.heard(e);
     } else if (e.type == "error") {
@@ -311,6 +333,7 @@ export class NotesView {
 
   close() {
     this.pen.stop();
+    this.hidden();
     this.rel = null;
     this.back = [];
     this.main.isConnected && this.main.replaceWith(this.empty);
@@ -354,8 +377,9 @@ export class NotesView {
         follow: (data, e) => this.follow(data, e),
         changed: text => Vault.edit(this.rel, text, this.id),
         paste: e => this.paste(e),
+        drop: e => dropped(e, this.ed, this.rel),
         menu: e => this.editMenu(e),
-        live: e => live(e, () => this.ed.resized()),
+        live: e => live(e, () => this.ed.resized(), code => window.komodo.go({ view: "tables", chart: code, note: this.rel })),
         liveHeight: height,
         drawn: u => this.pen.drawn(u),
         pen: () => this.pen.start(),
@@ -373,11 +397,15 @@ export class NotesView {
   host(at) {
     return {
       exists: t => !!Vault.resolve(t, at()),
-      live: e => live(e, () => this.pen.dress()),
+      live: e => live(e, () => this.pen.dress(), code => window.komodo.go({ view: "tables", chart: code, note: this.rel })),
       ink: t => /\.ink\.svg$/i.test(t) && !!Vault.inkRel(t, at()),
+      viewer: t => {
+        const r = Vault.resolve(t, at());
+        return r && isPage(r) ? r : null;
+      },
       picture: t => {
         const r = Vault.resolve(t, at());
-        return r && !/\.md$/i.test(r) ? PathUtils.toFileURI(Vault.path(r)) : null;
+        return r && !/\.(?:md|html?)$/i.test(r) ? PathUtils.toFileURI(Vault.path(r)) : null;
       },
       embed: async t => {
         const r = Vault.resolve(t, at());
@@ -406,6 +434,7 @@ export class NotesView {
     this.flip.setAttribute("aria-label", this.flip.title);
     this.flip.disabled = !this.readable;
     this.draw();
+    this.video.look();
     if (focus) {
       this.editing ? this.ed.focus() : this.scroll.focus({ preventScroll: true });
     }
@@ -431,7 +460,21 @@ export class NotesView {
       }
       this.scroll.scrollTop = top;
     }
+    this.placeViewers();
     this.backlinks(rel);
+  }
+
+  /** Only the way of looking at the note that's showing has pages running. */
+  placeViewers() {
+    const [on, off] = this.editing ? [this.ed.viewers, this.viewers] : [this.viewers, this.ed.viewers];
+    off.clear();
+    on.place();
+    on.soon();
+  }
+
+  hidden() {
+    this.viewers.clear();
+    this.ed?.viewers.clear();
   }
 
   async backlinks(rel) {
@@ -478,13 +521,15 @@ export class NotesView {
     } else if (note) {
       const [target, heading = ""] = note.split("#");
       const to = Vault.resolve(note, this.rel);
-      if (to && /\.md$/i.test(to)) {
+      if (to && isPage(to)) {
+        Komodo.go(topWindow(), PathUtils.toFileURI(Vault.path(to)), "tab");
+      } else if (to && /\.md$/i.test(to)) {
         this.open(to, { heading, follow: true });
       } else if (!to) {
         this.create(target.slice(target.lastIndexOf("/") + 1), dirOf(this.rel));
       }
     } else if (url) {
-      if (/^(https?|mailto):/i.test(url)) {
+      if (/^(https?|mailto):/i.test(url) || opens(url)) {
         openLink(url, e);
       } else {
         let t = url;
@@ -522,6 +567,10 @@ export class NotesView {
       return true;
     }
     const text = data.getData("text/plain").trim();
+    if (pastedPage(text, this.ed, this.rel)) {
+      e.preventDefault();
+      return true;
+    }
     const picked = this.ed.selected();
     if (picked && !picked.includes("\n") && /^https?:\/\/\S+$/.test(text)) {
       e.preventDefault();
@@ -537,8 +586,10 @@ export class NotesView {
     }
     e.preventDefault();
     const has = !!this.ed.selected();
+    const math = e.target.closest?.(".math[data-tex]")?.dataset.tex;
     menu(null, [
       ...this.pen.menuFor(e.target, e.clientX, e.clientY),
+      !!math && { label: "Plot this equation", run: () => this.plot(math) },
       has && { label: "Cut", run: () => { this.ed.focus(); document.execCommand("cut"); } },
       has && { label: "Copy", run: () => { this.ed.focus(); document.execCommand("copy"); } },
       { label: "Paste", run: async () => this.ed.insert(await navigator.clipboard.readText()) },
@@ -546,9 +597,83 @@ export class NotesView {
       { label: `Draw  (${Komodo.penKey})`, run: () => this.pen.start() },
       { label: "Equation", run: () => this.ed.equation(false) },
       { label: "Equation on its own line", run: () => this.ed.equation(true) },
-      { label: "Live table…", run: () => this.liveMenu({ x: e.clientX, y: e.clientY }) },
+      { label: "Live table, chart or plot…", run: () => this.liveMenu({ x: e.clientX, y: e.clientY }) },
+      { label: "HTML page that runs here…", run: () => this.addPage() },
+      { label: "Cite a paper…", run: () => this.cite() },
+      { label: "Update the reference list", run: () => this.references() },
     ].filter(x => x !== false), { x: e.clientX, y: e.clientY });
     return true;
+  }
+
+  /** Opens the plotter with an equation from this note. */
+  async plot(math) {
+    try {
+      const { fromMath } = await import("./plotview.mjs");
+      const code = await fromMath(math);
+      code && window.komodo.go({ view: "tables", plot: `type: plot\n${code}` });
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  /** Copies a page into the notes folder and runs it in this note. */
+  async addPage() {
+    try {
+      const path = await pickFile({ title: "Pick a page to run in the note", filters: [["Web page", "*.html; *.htm"]] });
+      if (path) {
+        this.ed.block(await addPage({ path }, this.rel));
+        this.ed.refresh();
+      }
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  /** Can a time go into the open note? */
+  get writing() {
+    return !!this.rel && this.editing && this.main.isConnected;
+  }
+
+  /** Writes where a video is into the note. */
+  async time(m, photo) {
+    const { rel } = this;
+    const { text, picture } = await written(m, photo, rel);
+    if (rel == this.rel) {
+      this.ed.moment(text, picture);
+      picture && this.ed.refresh();
+    }
+  }
+
+  /** Puts a link to one of your papers where the cursor is. */
+  async cite() {
+    try {
+      const text = await citeInNote();
+      if (text) {
+        this.ed.insert(text);
+        this.ed.focus();
+      }
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  /** Lists every paper the note links to, at its end or where the list was before. */
+  async references() {
+    try {
+      const { rel } = this;
+      const r = await references(this.ed.value);
+      if (rel != this.rel) {
+        return;
+      }
+      if (!r) {
+        toast("This note doesn't cite anything from your library yet. Use “Cite a paper…” where you mention one.");
+        return;
+      }
+      this.ed.view.dispatch({ changes: { from: r.from, to: r.to, insert: r.insert }, userEvent: "input" });
+      toast(r.count == 1 ? "1 reference listed" : `${r.count} references listed`);
+    } catch (e) {
+      fail(e);
+    }
   }
 
   /** Puts a live table on its own lines, with the cursor after it. */
@@ -666,10 +791,10 @@ export class NotesView {
 
   noteMenu(anchor, rel = this.rel, at = null) {
     menu(anchor, [
-      ...(rel == this.rel && this.editing && anchor ? [{ label: "Insert live table…", run: () => {
+      ...(rel == this.rel && this.editing && anchor ? [{ label: "Insert live table, chart or plot…", run: () => {
         const r = anchor.getBoundingClientRect();
         this.liveMenu({ x: r.right - 200, y: r.bottom });
-      } }, null] : []),
+      } }, { label: "Insert an HTML page that runs…", run: () => this.addPage() }, { label: "Cite a paper…", run: () => this.cite() }, { label: "Update the reference list", run: () => this.references() }, null] : []),
       { label: "Rename…", run: async () => {
         const r = await ask({ title: "Rename note", fields: [{ name: "name", label: "Name", value: titleOf(rel) }], ok: "Rename" });
         r && safeName(r.name) && this.move(rel, safeName(r.name), dirOf(rel));

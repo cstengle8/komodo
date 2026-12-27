@@ -23,16 +23,18 @@ const COLS = [
   { key: "n", label: "", w: 40 },
   { key: "name", label: "Task", w: 220 },
   { key: "dur", label: "Time", w: 62 },
-  { key: "start", label: "Start", w: 98 },
-  { key: "finish", label: "Finish", w: 98 },
+  { key: "start", label: "Start", w: 112 },
+  { key: "finish", label: "Finish", w: 112 },
   { key: "after", label: "After", w: 84 },
   { key: "done", label: "Done", w: 54 },
+  { key: "due", label: "Deadline", w: 98 },
   { key: "who", label: "Who", w: 92 },
   { key: "cost", label: "Cost", w: 76 },
   { key: "slack", label: "Slack", w: 58 },
 ];
 const FEW = ["name", "finish", "done"];
 const WEEKS = [["0111110", "Monday to Friday"], ["0111100", "Monday to Thursday"], ["0111111", "Monday to Saturday"], ["1111111", "Every day"]];
+const ASAP = "As early as it can";
 const dark = matchMedia("(prefers-color-scheme: dark)");
 const narrow = matchMedia("(width <= 760px)");
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -105,6 +107,7 @@ export class ProjectsView {
         button("undo", "Undo (Ctrl+Z)", () => this.step(this.undo, this.redo), wide),
         button("outdent", "Move out of the group (Alt+Shift+Left)", () => this.indent(-1), wide),
         button("indent", "Make part of the task above (Alt+Shift+Right)", () => this.indent(1), wide),
+        button("catchup", "Move unfinished work to today", () => this.catchUp(), wide),
         button("farther", "Zoom out", () => this.zoom(-1), wide),
         button("closer", "Zoom in", () => this.zoom(1), wide),
         this.flip,
@@ -186,7 +189,7 @@ export class ProjectsView {
         return { ...v, start: readDate(v.start) };
       } });
     if (r) {
-      this.make({ id: null, name: r.name.trim(), start: r.start, week: [...r.week].map(Number), off: [], notes: "" }, []);
+      this.make({ id: null, name: r.name.trim(), start: r.start, week: [...r.week].map(Number), off: [], notes: "", asof: null }, []);
     }
   }
 
@@ -318,7 +321,7 @@ export class ProjectsView {
   }
 
   fresh(level, more = {}) {
-    return { id: Math.max(0, ...this.tasks.map(t => t.id)) + 1, level, name: "", dur: 1, from: null, after: [], done: 0, who: "", cost: 0, notes: "", shut: false, base: null, ...more };
+    return { id: Math.max(0, ...this.tasks.map(t => t.id)) + 1, level, name: "", dur: 1, from: null, after: [], done: 0, who: "", cost: 0, notes: "", shut: false, base: null, rule: null, began: null, ended: null, due: null, ...more };
   }
 
   /** The chosen rows, as places in tasks, with everything in the groups among them. */
@@ -430,15 +433,63 @@ export class ProjectsView {
   }
 
   finishTask(tasks, on) {
-    this.edit(() => {
-      const ends = S.groups(this.tasks);
-      for (const t of tasks) {
-        const i = this.tasks.findIndex(x => x.id == t.id);
+    const ends = S.groups(this.tasks);
+    const old = [];
+    const ok = this.edit(() => {
+      for (const { id } of tasks) {
+        const i = this.tasks.findIndex(x => x.id == id);
         for (let k = i; k < ends[i]; k++) {
-          this.tasks[k].done = on ? 100 : 0;
+          const t = this.tasks[k];
+          const x = this.r.rows.get(t.id);
+          if (!x.group && t.done != (on ? 100 : 0)) {
+            on && x.finish < today() && old.push(t.id);
+            S.progress(t, x, on ? 100 : 0, today());
+          }
         }
       }
     });
+    // Nobody knows yet whether it was on time.
+    ok && old.length && toast(`${old.length == 1 ? "Done" : `${old.length} tasks done`}, down as finished on the day it was planned.`, { label: "It was today", run: () => this.edit(() => {
+      this.tasks.filter(t => old.includes(t.id) && t.ended).forEach(t => (t.ended = today()));
+    }) });
+  }
+
+  /** Nothing that still has to be done stays in the past. */
+  catchUp() {
+    if (!this.p || !this.r) {
+      return;
+    }
+    const was = this.r;
+    const leaves = this.tasks.filter(t => !was.rows.get(t.id).group);
+    const n = leaves.filter(t => was.rows.get(t.id).behind).length;
+    if (!n) {
+      toast(leaves.some(t => t.done < 100) ? "Nothing is behind: all the unfinished work is planned for today or later." : "There's no unfinished work.");
+      return;
+    }
+    if (this.edit(() => { this.p.asof = today(); })) {
+      const moved = leaves.filter(t => this.r.rows.get(t.id).ef > was.rows.get(t.id).ef + 1e-6).length;
+      const [a, b] = [show(was.finish), show(this.r.finish)];
+      toast(`Moved ${moved == 1 ? "1 task" : `${moved} tasks`}. ${a == b ? `Still done ${b}.` : `Done ${b} instead of ${a}.`}`, { label: "Undo", run: () => this.step(this.undo, this.redo) });
+    }
+    this.left.focus();
+  }
+
+  /** A date something really happened on. */
+  happened(v) {
+    const d = readDate(v);
+    if (d > today()) {
+      throw new Error("That's still to come, so it can't have happened then.");
+    }
+    return d;
+  }
+
+  /** Makes a task take so many days on the chart, also when part of it was moved. */
+  length(t, row, days) {
+    const d = row ? S.stretch(t, row, days, this.r.from) : days;
+    if (d === null) {
+      throw new Error("It has taken longer than that already.");
+    }
+    return d;
   }
 
   /** What was typed into a cell. */
@@ -488,20 +539,43 @@ export class ProjectsView {
         if (d === null) {
           throw new Error(`I can't read “${v}”. Try 3d, 2w, 4h, or 0 for a milestone.`);
         }
-        t.dur = d;
+        if (row && t.ended && !row.mile) {
+          throw new Error("It's finished, so its time comes from the days it really started and finished.");
+        }
+        t.dur = this.length(t, row, d);
         break;
       }
       case "start":
-        t.from = v ? this.settle(t, readDate(v)) : null;
+        if (row && !row.group && (t.began || t.done > 0)) {
+          if (!v) {
+            throw new Error("It has started already. Set Done to 0 to plan it again.");
+          }
+          t.began = this.happened(v);
+          if (t.ended && t.began > t.ended) {
+            throw new Error("That's after it finished.");
+          }
+          break;
+        }
+        this.pin(t, v ? readDate(v) : null);
         break;
       case "finish": {
         const { cal } = this.r;
+        if (row && !row.group && t.done >= 100) {
+          if (!v) {
+            throw new Error("It's finished. Lower Done to plan the rest of it.");
+          }
+          t.ended = this.happened(v);
+          if (t.began && t.ended < t.began) {
+            throw new Error("That's before it started. Change the start first.");
+          }
+          break;
+        }
         const n = cal.index(readDate(v));
         const s = Math.floor((row?.es ?? 0) + 1e-6);
         if (n < s) {
           throw new Error("That's before it starts. Change the start first.");
         }
-        t.dur = n - s + 1;
+        t.dur = this.length(t, row, n - s + 1);
         break;
       }
       case "after":
@@ -512,9 +586,12 @@ export class ProjectsView {
         if (!(n >= 0 && n <= 100)) {
           throw new Error("Type a number from 0 to 100.");
         }
-        t.done = Math.round(n);
+        Math.round(n) == t.done || S.progress(t, row, Math.round(n), today());
         break;
       }
+      case "due":
+        t.due = v ? readDate(v) : null;
+        break;
       case "cost": {
         const n = v ? Number(v.replace(/[$€£\s,]/g, "")) : 0;
         if (!Number.isFinite(n)) {
@@ -526,9 +603,16 @@ export class ProjectsView {
     }
   }
 
+  /** Gives a task that hasn't started a start date. One that must start on a date keeps that rule. */
+  pin(t, date) {
+    const must = t.rule == "mso" && date;
+    t.from = must ? date : date && this.settle(t, date);
+    t.rule = must ? "mso" : null;
+  }
+
   /** A start date that the links already give isn't worth pinning. */
   settle(t, date) {
-    const free = this.tasks.map(x => (x.id == t.id ? { ...x, from: null } : x));
+    const free = this.tasks.map(x => (x.id == t.id ? { ...x, from: null, rule: null } : x));
     const r = S.plan(this.p, free);
     return r.rows && r.cal.index(date) <= Math.floor(r.rows.get(t.id).es + 1e-6) && r.rows.get(t.id).es >= 0 ? null : date;
   }
@@ -579,12 +663,16 @@ export class ProjectsView {
     const did = leaves.reduce((s, t) => s + (r.rows.get(t.id).dur * t.done) / 100, 0);
     const cost = tasks.reduce((s, t) => s + t.cost, 0);
     const late = leaves.filter(t => r.rows.get(t.id).late).length;
+    const missed = tasks.filter(t => r.rows.get(t.id).missed).length;
+    const broken = tasks.filter(t => r.rows.get(t.id).broken).length;
     const crit = leaves.filter(t => r.rows.get(t.id).critical).length;
     const bits = tasks.length ? [
-      h("b", {}, `Done ${show(r.finish)}`), `${+r.end.toFixed(1)} working days`, `${work ? Math.round((did / work) * 100) : 0}% complete`,
-      crit && h("span", { class: "crit" }, `${crit} critical`), late && h("span", { class: "late" }, `${late} late`), cost && `Cost ${money(cost)}`,
+      h("b", {}, `Done ${show(r.finish)}`), `${+r.days.toFixed(1)} working days`, `${work ? Math.round((did / work) * 100) : 0}% complete`,
+      crit && h("span", { class: "crit" }, `${crit} critical`), late && h("span", { class: "late" }, `${late} late`),
+      missed && h("span", { class: "late" }, `${missed} past the deadline`), broken && h("span", { class: "late" }, `${broken} can't keep ${broken == 1 ? "its" : "their"} date`),
+      r.from > 0 && [...r.rows.values()].some(x => x.pushed) && `Unfinished work moved to ${this.p.asof == "auto" ? "today" : show(this.p.asof)}`, cost && `Cost ${money(cost)}`,
     ].filter(Boolean) : ["Type a task name in the first row and press Enter."];
-    this.where.textContent = tasks.length ? `${show(r.cal.date(0))} to ${show(r.finish)}` : `Starts ${show(this.p.start)}`;
+    this.where.textContent = tasks.length ? `${show(r.start)} to ${show(r.finish)}` : `Starts ${show(this.p.start)}`;
     this.status.replaceChildren(...bits.map(b => (typeof b == "string" ? h("span", {}, b) : b)));
   }
 
@@ -604,6 +692,8 @@ export class ProjectsView {
         return S.showAfter(t.after, id => this.tasks.findIndex(o => o.id == id) + 1);
       case "done":
         return `${Math.round(x.done)}%`;
+      case "due":
+        return show(t.due);
       case "who":
         return t.who;
       case "cost":
@@ -613,6 +703,8 @@ export class ProjectsView {
     }
     return "";
   }
+
+  days = n => (Math.abs(n) == 1 ? `${n} working day` : `${+n.toFixed(1)} working days`);
 
   /** The rows worth drawing: all of a normal project, and what's in view of a huge one. */
   range() {
@@ -648,6 +740,17 @@ export class ProjectsView {
           return cell;
         }
         cell.textContent = this.text(t, c.key);
+        const real = { start: t.began, finish: t.ended }[c.key];
+        if (real && !x.group) {
+          cell.classList.add("real");
+          cell.title = `Really ${c.key == "start" ? "started" : "finished"} ${show(real)}`;
+        } else if (c.key == "start" && x.broken) {
+          cell.classList.add("bad");
+          cell.title = `${x.broken} ${show(t.from)}: that can't be kept`;
+        } else if (c.key == "due" && x.missed) {
+          cell.classList.add("bad");
+          cell.title = `Missed by ${this.days(x.missed)}`;
+        }
         return cell;
       }));
       row.classList.toggle("on", i >= a && i <= b);
@@ -682,7 +785,7 @@ export class ProjectsView {
     return {
       text: d ? "#dcebea" : "#1c2e33", soft: d ? "#8aa5a8" : "#5d757b", line: d ? "rgba(255,255,255,.07)" : "rgba(10,40,50,.08)", strong: d ? "rgba(255,255,255,.16)" : "rgba(10,40,50,.18)", off: d ? "rgba(0,0,0,.2)" : "rgba(10,50,60,.05)",
       bar: d ? ["#3fae9f", "#1d6a63"] : ["#4bbcae", "#23877d"], crit: d ? ["#f09a52", "#a8571b"] : ["#f3a25d", "#c9671f"], done: d ? "rgba(2,20,22,.42)" : "rgba(4,45,48,.34)",
-      group: d ? "#9fc0c1" : "#3b565c", mile: d ? "#ffd94a" : "#c79400", link: d ? "#7d9a9d" : "#6d868b", today: "#e0586f", base: d ? "rgba(160,190,192,.55)" : "rgba(60,90,95,.45)", sheet: d ? "#0f1e21" : "#f5fafa",
+      group: d ? "#9fc0c1" : "#3b565c", mile: d ? "#ffd94a" : "#c79400", link: d ? "#7d9a9d" : "#6d868b", today: "#e0586f", due: d ? "#7fd6a0" : "#2f8f55", base: d ? "rgba(160,190,192,.55)" : "rgba(60,90,95,.45)", sheet: d ? "#0f1e21" : "#f5fafa",
     };
   }
 
@@ -690,17 +793,27 @@ export class ProjectsView {
   scale() {
     const z = ZOOM[this.set.zoom];
     const { r } = this;
-    const first = [this.p.start, r.cal.date(0), today() < this.p.start ? this.p.start : null, ...this.tasks.map(t => t.base?.[0])].filter(Boolean).sort()[0];
+    const first = [this.p.start, r.start, today() < this.p.start ? this.p.start : null, ...this.tasks.map(t => t.base?.[0])].filter(Boolean).sort()[0];
     const day0 = S.addDays(first, -(S.weekday(first) + 7) % 7 - (z > 10 ? 0 : 7));
     const room = this.right.clientWidth || 600;
-    const last = [r.finish, ...this.tasks.map(t => t.base?.[1])].filter(Boolean).sort().at(-1);
+    const last = [r.finish, ...this.tasks.flatMap(t => [t.base?.[1], t.due])].filter(Boolean).sort().at(-1);
     const days = Math.max(Math.ceil(room / z), S.daysBetween(day0, last) + Math.ceil(200 / z) + 3);
     const x = date => S.daysBetween(day0, date) * z;
     const frac = n => n - Math.floor(n + 1e-6);
+    const begin = n => x(r.cal.date(n)) + Math.max(0, frac(n)) * z;
+    const end = n => (frac(n) < 1e-6 && n > 1e-6 ? x(r.cal.date(Math.round(n) - 1)) + z : x(r.cal.date(n)) + Math.max(0, frac(n)) * z);
     return {
-      z, day0, days, width: days * z, x,
-      begin: n => x(r.cal.date(n)) + Math.max(0, frac(n)) * z,
-      end: n => (frac(n) < 1e-6 && n > 1e-6 ? x(r.cal.date(Math.round(n) - 1)) + z : x(r.cal.date(n)) + Math.max(0, frac(n)) * z),
+      z, day0, days, width: days * z, x, begin, end,
+      /** From where to where a row goes. Real dates can be on days off. */
+      span: (t, q) => {
+        if (q.mile) {
+          const at = t.ended || t.began ? x(q.finish) + (t.ended ? z : 0) : q.edge ? end(q.es) : begin(q.es);
+          return [at, at];
+        }
+        const from = (t.began || q.group) && q.start < r.cal.date(q.es) ? x(q.start) : begin(q.es);
+        const to = q.ef < 1e-6 || ((t.ended || q.group) && q.finish > r.cal.date(Math.max(0, Math.ceil(q.ef - 1e-6) - 1))) ? x(q.finish) + z : end(q.ef);
+        return [from, Math.max(from + 3, to)];
+      },
       date: px => S.addDays(day0, Math.floor(px / z)),
     };
   }
@@ -770,41 +883,58 @@ export class ProjectsView {
     vis.forEach((t, i) => {
       const x = r.rows.get(t.id);
       if (i < lo || i >= hi) {
-        const mx = x.edge ? k.end(x.es) : k.begin(x.es);
-        ends.set(t.id, !x.group && x.dur < 1e-6 ? [mx - 7, mx + 7] : [k.begin(x.es), Math.max(k.begin(x.es) + 3, k.end(x.ef))]);
+        const [e0, e1] = k.span(t, x);
+        ends.set(t.id, x.mile ? [e0 - 7, e0 + 7] : [e0, e1]);
         return;
       }
       const y = mid(i);
       const crit = x.critical && this.set.critical;
       const g = svg("g", { "data-id": t.id, class: "gb" });
-      const about = `${t.name || "Untitled"}\n${show(x.start)}${x.finish == x.start ? "" : ` to ${show(x.finish)}`}, ${x.dur < 1e-6 && !x.group ? "milestone" : S.showLength(x.dur)}, ${Math.round(x.done)}% done${x.group ? "" : x.slack ? `\n${S.showLength(x.slack)} of slack` : x.done < 100 ? "\nCritical: if this slips, everything does" : ""}${x.late ? "\nLate" : ""}${x.over ? `\n${x.over} working days later than the baseline` : ""}`;
+      const about = `${t.name || "Untitled"}\n${show(x.start)}${x.finish == x.start ? "" : ` to ${show(x.finish)}`}, ${x.mile ? "milestone" : S.showLength(x.dur)}, ${Math.round(x.done)}% done${x.group || x.done >= 100 ? "" : x.slack > 0 ? `\n${S.showLength(x.slack)} of slack` : x.slack < 0 ? `\nCritical: ${this.days(-x.slack)} too late for a date that can't move` : "\nCritical: if this slips, everything does"}${x.group || !t.began ? "" : `\nReally started ${show(t.began)}${t.ended ? `, finished ${show(t.ended)}` : ""}`}${x.pushed && !x.group ? `\n${t.began || t.done ? "What's left was" : "It was"} moved to ${show(r.cal.date(r.from))}` : ""}${t.due ? `\nDeadline ${show(t.due)}${x.missed ? `, missed by ${this.days(x.missed)}` : ""}` : ""}${x.broken ? `\n${x.broken} ${show(t.from)}: that can't be kept` : ""}${x.late ? "\nLate" : ""}${x.over ? `\n${x.over} working days later than the baseline` : ""}`;
       g.append(svg("title", {}, about));
       if (t.base) {
         const [b0, b1] = [k.x(t.base[0]), k.x(t.base[1]) + k.z];
         g.append(svg("rect", { x: b0, y: y + 9.5, width: Math.max(2, b1 - b0), height: 3, rx: 1.5, fill: c.base }));
       }
       let label;
-      if (!x.group && x.dur < 1e-6) {
-        const mx = x.edge ? k.end(x.es) : k.begin(x.es);
+      const [x0, x1] = k.span(t, x);
+      if (x.mile) {
+        const mx = x0;
         ends.set(t.id, [mx - 7, mx + 7]);
         g.append(svg("path", { d: `M${mx} ${y - 8}L${mx + 8} ${y}L${mx} ${y + 8}L${mx - 8} ${y}Z`, fill: crit ? "url(#g-crit)" : c.mile, stroke: c.sheet, "stroke-width": 1, "data-part": "bar" }));
         label = mx + 13;
       } else {
-        const x0 = k.begin(x.es);
-        const x1 = Math.max(x0 + 3, k.end(x.ef));
         ends.set(t.id, [x0, x1]);
         if (x.group) {
           const w = Math.min(6, (x1 - x0) / 2);
           g.append(svg("path", { d: `M${x0} ${y - 5}H${x1}V${y + 6}L${x1 - w} ${y}H${x0 + w}L${x0} ${y + 6}Z`, fill: crit ? c.crit[1] : c.group, "data-part": "bar" }));
         } else {
           const w = x1 - x0;
-          const rx = Math.min(5, w / 2);
-          g.append(svg("rect", { x: x0, y: y - 8, width: w, height: 16, rx, fill: `url(#${crit ? "g-crit" : "g-bar"})`, stroke: "rgba(255,255,255,.28)", "stroke-width": .8, opacity: x.done >= 100 ? .55 : 1, "data-part": "bar" }));
-          x.done > 0 && x.done < 100 && g.append(svg("rect", { x: x0, y: y + 3, width: (w * x.done) / 100, height: 5, rx: Math.min(2.5, rx), fill: c.done, "pointer-events": "none" }));
+          const piece = (a, b) => {
+            const rx = Math.min(5, (b - a) / 2);
+            g.append(svg("rect", { x: a, y: y - 8, width: b - a, height: 16, rx, fill: `url(#${crit ? "g-crit" : "g-bar"})`, stroke: "rgba(255,255,255,.28)", "stroke-width": .8, opacity: x.done >= 100 ? .55 : 1, "data-part": "bar" }));
+          };
+          const did = width => g.append(svg("rect", { x: x0, y: y + 3, width, height: 5, rx: Math.min(2.5, w / 2), fill: c.done, "pointer-events": "none" }));
+          if (x.pushed && (t.began || t.done > 0)) {
+            // What was done then, and the rest from the day it was moved to.
+            const [a, b] = [t.done > 0 ? Math.max(x0 + 3, k.end(x.es + (t.dur * t.done) / 100)) : x0, k.begin(r.from)];
+            b > a && g.append(svg("line", { x1: a, x2: b, y1: y, y2: y, stroke: crit ? c.crit[0] : c.bar[0], "stroke-width": 2, "stroke-dasharray": "2 3" }), svg("rect", { x: a, y: y - 8, width: b - a, height: 16, fill: "transparent", "data-part": "bar" }));
+            a > x0 && piece(x0, a);
+            a > x0 && did(a - x0);
+            piece(Math.min(b, x1 - 3), x1);
+          } else {
+            piece(x0, x1);
+            x.done > 0 && x.done < 100 && did((w * x.done) / 100);
+          }
           x.done >= 100 && w > 16 && g.append(svg("path", { d: `M${x0 + w / 2 - 4} ${y}l3 3 5-6`, fill: "none", stroke: "#fff", "stroke-width": 1.8, "pointer-events": "none" }));
           picture || g.append(svg("rect", { x: x1 - Math.min(6, w / 3), y: y - 9, width: Math.min(6, w / 3) + 2, height: 18, fill: "transparent", "data-part": "size" }));
         }
         label = x1 + 9;
+      }
+      if (t.due) {
+        const dx = k.x(t.due) + k.z;
+        g.append(svg("path", { d: `M${dx} ${y + 9}l-5.5-7h3.2v-10h4.6v10h3.2z`, fill: x.missed ? c.today : c.sheet, stroke: x.missed ? c.sheet : c.due, "stroke-width": x.missed ? 3 : 1.5, "stroke-linejoin": "round", ...(x.missed ? { "paint-order": "stroke" } : {}), class: "due-mark", "pointer-events": "none" }));
+        label = Math.abs(dx - label) < 14 || (dx > label && dx < label + 60) ? dx + 12 : label;
       }
       if (!picture) {
         const [e0, e1] = ends.get(t.id);
@@ -919,8 +1049,8 @@ export class ProjectsView {
     }
     const cell = this.left.querySelector(`[data-i="${a}"] [data-c="${c}"]`);
     const x = t && this.r.rows.get(t.id);
-    const now = !t ? "" : key == "start" || key == "finish" ? x[key] : key == "cost" ? String(t.cost || "") : key == "done" ? String(Math.round(x.done)) : key == "name" ? t.name : this.text(t, key);
-    const box = h("input", { type: "text", class: "cell-edit", value: first ?? now, spellcheck: false, placeholder: { after: "3, 5SS+2d", dur: "3d, 2w, 4h, 0", start: "jan 5", finish: "jan 9" }[key] ?? "" });
+    const now = !t ? "" : key == "start" || key == "finish" ? x[key] : key == "due" ? (t.due ?? "") : key == "cost" ? String(t.cost || "") : key == "done" ? String(Math.round(x.done)) : key == "name" ? t.name : this.text(t, key);
+    const box = h("input", { type: "text", class: "cell-edit", value: first ?? now, spellcheck: false, placeholder: { after: "3, 5SS+2d", dur: "3d, 2w, 4h, 0", start: "jan 5", finish: "jan 9", due: "jan 9" }[key] ?? "" });
     const pad = key == "name" && t ? cell.querySelector(".tx").offsetLeft - cell.offsetLeft - 5 : 0;
     box.style.marginInlineStart = `${Math.max(0, pad)}px`;
     let over = false;
@@ -1234,14 +1364,21 @@ export class ProjectsView {
     const { cal } = this.r;
     let moved = false;
     let to = null;
+    const held = this.tasks.find(t => t.id == id);
+    const stuck = row.group ? "" : part == "size" ? held.ended && "It's finished. Change the day it finished in the list." : part == "bar" && (held.began || held.done > 0) && "It has started already, so it stays there. The day it started can be changed in the list.";
     const point = m => {
       const q = this.pic.getBoundingClientRect();
       return [m.clientX - q.left, m.clientY - q.top];
     };
     const [px] = point(e);
-    const edge = part == "size" ? k.end(row.ef) : row.edge ? k.end(row.es) : k.begin(row.es);
+    const edge = k.span(held, row)[part == "size" ? 1 : 0];
     const move = m => {
       if (!moved && Math.hypot(m.clientX - x0, m.clientY - y0) < 4) {
+        return;
+      }
+      if (stuck) {
+        moved || toast(stuck);
+        moved = true;
         return;
       }
       moved = true;
@@ -1261,11 +1398,11 @@ export class ProjectsView {
       if (part == "size") {
         // The last day it still covers.
         const last = cal.index(S.addDays(k.day0, Math.ceil(at / k.z - 0.5) - 1));
-        t.dur = Math.max(1, last - Math.floor(row.es + 1e-6) + 1);
+        t.dur = S.stretch(t, row, Math.max(1, last - Math.floor(row.es + 1e-6) + 1), this.r.from) ?? t.dur;
       } else {
         const day = S.addDays(k.day0, Math.round(at / k.z) - (row.edge ? 1 : 0));
         [this.p, this.tasks] = [p, tasks];
-        t.from = this.settle(t, cal.date(cal.index(day)));
+        this.pin(t, cal.date(cal.index(day)));
       }
       [this.p, this.tasks] = [p, tasks];
       const keep = right.scrollLeft;
@@ -1358,13 +1495,14 @@ export class ProjectsView {
           b.after.some(a => a.id == picked[i].id) || b.after.push({ id: picked[i].id, type: "FS", lag: 0 });
         });
       }) },
-      t.from && { label: `Let it start as early as it can (now not before ${show(t.from)})`, run: () => this.edit(() => { this.tasks.find(q => q.id == t.id).from = null; }) },
+      !x.group && !t.began && !t.done && { label: "Started today", run: () => this.edit(() => { this.tasks.find(q => q.id == t.id).began = today(); }) },
+      !t.began && !t.done && (t.from || t.rule == "alap") && { label: `Let it start as early as it can (now: ${S.RULES[t.rule ?? "snet"].says.toLowerCase()}${t.from ? ` ${show(t.from)}` : ""})`, run: () => this.edit(() => Object.assign(this.tasks.find(q => q.id == t.id), { from: null, rule: null })) },
       null,
       { label: "Add a task above", run: () => this.insert() },
       { label: "Make part of the task above", run: () => this.indent(1) },
       t.level > 0 && { label: "Move out of the group", run: () => this.indent(-1) },
       null,
-      { label: "Remind me when it's due…", run: () => window.komodo.go({ view: "reminders", remind: { title: `${t.name} (${this.p.name})`, link: null, when: `${x.finish} 9am` } }) },
+      { label: "Remind me when it's due…", run: () => window.komodo.go({ view: "reminders", remind: { title: `${t.name} (${this.p.name})`, link: null, when: `${t.due ?? x.finish} 9am` } }) },
       note && { label: "Open its note", run: () => window.komodo.go(Vault.resolve(note) ? { view: "notes", note: Vault.resolve(note) } : { view: "notes", make: note }) },
       { label: rows.length == 1 ? "Delete" : `Delete ${rows.length} tasks`, danger: true, run: () => this.delete() },
     ].filter(q => q !== false && q !== undefined && q !== 0), { x: e.clientX, y: e.clientY });
@@ -1376,17 +1514,38 @@ export class ProjectsView {
     }
     const x = this.r.rows.get(t.id);
     const f = (name, label, value, more = {}) => ({ name, label, value, ...more });
-    const r = await ask({ title: `Task ${this.tasks.indexOf(t) + 1}`, ok: "Save", fields: [
-      f("name", "Name", t.name), ...(x.group ? [] : [f("dur", "Time (0 for a milestone)", this.text(t, "dur"))]),
-      f("start", "Don't start before", t.from ?? "", { placeholder: "As early as it can" }), f("after", "After (row numbers)", this.text(t, "after"), { placeholder: "3, 5SS+2d" }),
-      ...(x.group ? [] : [f("done", "Done, in %", String(t.done))]), f("who", "Who", t.who), f("cost", "Cost", t.cost ? String(t.cost) : ""), f("notes", "Notes", t.notes, { placeholder: "[[Name of a note]] links to it" })],
+    const rule = t.rule ?? (t.from ? "snet" : "");
+    const r = await ask({ title: `Task ${this.tasks.indexOf(t) + 1}`, ok: "Save", wide: true, fields: [
+      f("name", "Name", t.name, { full: true }), ...(x.group ? [] : [f("dur", "Time (0 for a milestone)", this.text(t, "dur"))]), f("after", "After (row numbers)", this.text(t, "after"), { placeholder: "3, 5SS+2d" }),
+      ...(x.group ? [f("start", "Don't start before", t.from ?? "", { placeholder: ASAP })] : [f("rule", "When", rule, { type: "select", options: [["", ASAP], ...Object.entries(S.RULES).map(([k, v]) => [k, v.says])] }), f("start", "Date for that", t.from ?? "", { placeholder: "jan 5" })]),
+      f("due", "Deadline", t.due ?? "", { placeholder: "None" }),
+      ...(x.group ? [] : [f("done", "Done, in %", String(t.done)), f("began", "Really started", t.began ?? "", { placeholder: "Not yet" }), f("ended", "Really finished", t.ended ?? "", { placeholder: "Not yet" })]),
+      f("who", "Who", t.who), f("cost", "Cost", t.cost ? String(t.cost) : ""), f("notes", "Notes", t.notes, { placeholder: "[[Name of a note]] links to it", full: true })],
       check: v => {
         const days = this.p.week.filter(Boolean).length || 5;
         const copy = { ...t };
-        for (const key of ["name", "dur", "after", "done", "who", "cost"]) {
-          key in v && this.assign(copy, x, key, v[key].trim(), days);
+        for (const key of ["name", "dur", "after", "done", "who", "cost", "due"]) {
+          key in v && (key != "dur" || v.dur.trim() != this.text(t, "dur")) && this.assign(copy, x, key, v[key].trim(), days);
         }
-        copy.from = v.start.trim() ? readDate(v.start) : null;
+        const from = v.start.trim() ? readDate(v.start) : null;
+        // A date without a rule, or the other way round, says enough.
+        const kind = v.rule || (from && from != t.from ? "snet" : "");
+        if (kind && kind != "alap" && !from && !x.group) {
+          throw new Error(`“${S.RULES[kind].says}” needs a date.`);
+        }
+        copy.from = x.group ? from : !kind || kind == "alap" ? null : from;
+        copy.rule = x.group || !kind || kind == "snet" ? null : kind;
+        if (!x.group) {
+          // Only what was changed here; Done may have changed them too.
+          v.began.trim() == (t.began ?? "") || (copy.began = v.began.trim() ? this.happened(v.began) : null);
+          if (v.ended.trim() != (t.ended ?? "")) {
+            copy.ended = v.ended.trim() ? this.happened(v.ended) : null;
+            copy.ended && copy.done < 100 && S.progress(copy, x, 100, today());
+          }
+          if (copy.began && copy.ended && copy.began > copy.ended) {
+            throw new Error("It can't finish before it started.");
+          }
+        }
         copy.notes = v.notes.trim();
         return copy;
       } });
@@ -1434,8 +1593,9 @@ export class ProjectsView {
       { name: "start", label: "Starts", value: this.p.start },
       { name: "week", label: "Work days", type: "select", value: week, options: WEEKS.some(w => w[0] == week) ? WEEKS : [[week, "As it is now"], ...WEEKS] },
       { name: "off", label: "Days off", value: this.p.off.join(", "), placeholder: "2027-01-18, 2027-12-24..2028-01-01" },
+      { name: "asof", label: "Work that isn't done in time", type: "select", value: this.p.asof ?? "", options: [["", "Stays where it was planned"], ...(S.isDate(this.p.asof ?? "") ? [[this.p.asof, `Was moved to ${show(this.p.asof)}`]] : []), ["auto", "Moves along with today, every day"]] },
       { name: "notes", label: "Notes", value: this.p.notes, placeholder: "[[Name of a note]] links to it" }],
-      check: v => ({ start: readDate(v.start), week: [...v.week].map(Number), notes: v.notes.trim(), off: v.off.split(/[,;]+/).map(s => s.trim()).filter(Boolean).map(s => {
+      check: v => ({ asof: v.asof || null, start: readDate(v.start), week: [...v.week].map(Number), notes: v.notes.trim(), off: v.off.split(/[,;]+/).map(s => s.trim()).filter(Boolean).map(s => {
         const [a, b] = s.split(/\s*(?:\.\.|\bto\b)\s*/).map(readDate);
         return b && b != a ? `${a}..${b}` : a;
       }) }) });
@@ -1476,10 +1636,10 @@ export class ProjectsView {
 
   csv() {
     const q = v => (/[",\n]/.test(String(v)) || /^[=+@-]/.test(String(v)) ? `"${(/^[=+@-]/.test(String(v)) ? `'${v}` : String(v)).replaceAll('"', '""')}"` : String(v));
-    const head = ["Row", "WBS", "Task", "Days", "Start", "Finish", "After", "Done %", "Who", "Cost", "Slack days", "Critical", "Notes"];
+    const head = ["Row", "WBS", "Task", "Days", "Start", "Finish", "After", "Done %", "Who", "Cost", "Slack days", "Critical", "Deadline", "Really started", "Really finished", "Rule", "Notes"];
     return `\ufeff${[head, ...this.tasks.map((t, i) => {
       const x = this.r.rows.get(t.id);
-      return [i + 1, x.wbs, t.name, +x.dur.toFixed(3), x.start, x.finish, this.text(t, "after"), Math.round(x.done), t.who, x.cost || "", x.group ? "" : +x.slack.toFixed(3), x.critical ? "yes" : "", t.notes];
+      return [i + 1, x.wbs, t.name, +x.dur.toFixed(3), x.start, x.finish, this.text(t, "after"), Math.round(x.done), t.who, x.cost || "", x.group ? "" : +x.slack.toFixed(3), x.critical ? "yes" : "", t.due ?? "", (!x.group && t.began) || "", (!x.group && t.ended) || "", t.from || t.rule == "alap" ? `${S.RULES[t.rule ?? "snet"].says}${t.from ? ` ${t.from}` : ""}` : "", t.notes];
     })].map(r => r.map(q).join(",")).join("\r\n")}\r\n`;
   }
 
@@ -1490,7 +1650,7 @@ export class ProjectsView {
     pen.font = `12.5px ${font}`;
     const wide = clamp(Math.max(...this.vis.map(t => pen.measureText(t.name).width + t.level * 14)) + 34, 140, 460);
     // Up to the end of the last bar and its label.
-    const right = Math.min(k.width, k.x(this.r.finish) + k.z + 130);
+    const right = Math.min(k.width, k.x([this.r.finish, ...this.tasks.map(t => t.due)].filter(Boolean).sort().at(-1)) + k.z + 130);
     const rows = svg("g", { "font-size": 12.5, fill: c.text }, ...this.vis.map((t, i) => svg("text", { x: 14 + t.level * 14, y: i * ROW + ROW / 2 + 4, ...(this.r.rows.get(t.id).group ? { "font-weight": 600 } : {}) }, t.name)));
     const lines = svg("g", { stroke: c.line }, ...this.vis.map((_, i) => svg("line", { x1: 0, x2: wide + right, y1: i * ROW, y2: i * ROW })));
     const [w, t] = [wide + right, HEAD + height + 44];

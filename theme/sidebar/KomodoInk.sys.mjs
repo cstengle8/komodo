@@ -82,7 +82,7 @@ export function hits({ w, p }, x, y, r) {
 const plain = s => ({ t: s.t, c: s.c, w: r1(s.w), p: s.p.map(r1), ...(s.f ? { f: s.f.map(n => Math.round(n * 100) / 100) } : {}) });
 
 /** Takes strokes from a file, dropping anything that isn't one. */
-export function cleanStrokes(list) {
+export function cleanStrokes(list, widest = 80) {
   const num = a => Array.isArray(a) && a.every(Number.isFinite);
   return (Array.isArray(list) ? list : [])
     .filter(s => s && num(s.p) && s.p.length >= 2 && s.p.length % 2 == 0 && Number.isFinite(s.w))
@@ -90,7 +90,7 @@ export function cleanStrokes(list) {
       id: newId(),
       t: s.t == "hi" ? "hi" : "pen",
       c: COLORS[s.c] ? s.c : 0,
-      w: Math.max(0.3, Math.min(80, s.w)),
+      w: Math.max(0.3, Math.min(widest, s.w)),
       p: s.p.slice(),
       ...(num(s.f) && s.f.length == s.p.length / 2 ? { f: s.f.slice() } : {}),
     }));
@@ -126,7 +126,8 @@ export function fromSVG(text) {
 
 /**
  * Marks on things: [{kind, key, n, was?, stale?, w, h, strokes}]
- * and on words: [{kind: "text", mode, col?, parts, strokes}], see below.
+ * and on words: [{kind: "text", mode, col?, parts, strokes}], see below,
+ * and on a PDF: [{kind: "pdf", page, mode, said: ["the words", ...], strokes}], see KomodoPdf.
  */
 export const packMarks = marks => marks.map(m => ({ ...m, ...(m.parts ? { parts: m.parts.map(p => ({ ...p, boxes: p.boxes.map(b => b.map(r1)) })) } : {}), strokes: m.strokes.map(plain) }));
 
@@ -161,7 +162,13 @@ export function cleanMarks(marks) {
       h: Number(m.h) || 1,
       strokes: cleanStrokes(m.strokes),
     }))
-    .concat(words)
+    .concat(words, all.filter(m => m?.kind == "pdf" && Number.isInteger(m.page) && m.page > 0 && ["words", "block", "link", "pin", "page"].includes(m.mode)).map(m => ({
+      kind: "pdf",
+      page: m.page,
+      mode: m.mode,
+      said: (Array.isArray(m.said) ? m.said : []).slice(0, 2).map(t => String(t).slice(0, 2000)),
+      strokes: cleanStrokes(m.strokes, 2000),
+    })))
     .filter(m => m.strokes.length);
 }
 

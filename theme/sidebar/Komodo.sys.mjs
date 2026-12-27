@@ -13,15 +13,24 @@ import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 const BASE = "chrome://browser/content/komodo/";
 const SKIN = "chrome://browser/skin/komodo/";
 const SIDEBAR = "viewKomodoSidebar";
+/** Keys for the video you're watching, the letters YouTube uses too. */
+const VIDEO_KEYS = {
+  time: ["key_komodoTime", "N"],
+  back: ["key_komodoBack", "J"],
+  toggle: ["key_komodoPlay", "K"],
+  forward: ["key_komodoForward", "L"],
+};
 const LOGOS = ["smoke", "teal", "amber"];
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   ShortcutUtils: "resource://gre/modules/ShortcutUtils.sys.mjs",
   CustomizableUI: "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
+  KomodoParts: `${BASE}KomodoParts.sys.mjs`,
   KomodoReminders: `${BASE}KomodoReminders.sys.mjs`,
   KomodoSites: `${BASE}KomodoSites.sys.mjs`,
   KomodoVault: `${BASE}KomodoVault.sys.mjs`,
+  KomodoVideo: `${BASE}KomodoVideo.sys.mjs`,
   pageKey: `${BASE}KomodoSites.sys.mjs`,
   stamp: `${BASE}KomodoVault.sys.mjs`,
 });
@@ -82,6 +91,15 @@ export const Komodo = {
       messageManagerGroups: ["browsers"],
     });
 
+    // Only while you're using a video's controls in the sidebar.
+    ChromeUtils.registerWindowActor("KomodoVideo", {
+      parent: { esModuleURI: `${BASE}KomodoVideoParent.sys.mjs` },
+      child: { esModuleURI: `${BASE}KomodoVideoChild.sys.mjs` },
+      matches: ["https://*/*", "http://*/*", "file:///*"],
+      messageManagerGroups: ["browsers"],
+      allFrames: true,
+    });
+
     Services.obs.addObserver(win => this._window(win), "browser-delayed-startup-finished");
     Services.obs.addObserver(win => this.show(win, { view: "page", write: true }), "komodo-page-note");
     Services.obs.addObserver(() => {
@@ -98,7 +116,7 @@ export const Komodo = {
     lazy.KomodoSites.listen(e => {
       for (const win of e.marks ? Services.wm.getEnumerator("navigator:browser") : []) {
         for (const browser of win.browsingContext.usePrivateBrowsing ? [] : win.gBrowser?.browsers ?? []) {
-          const actor = browser.browsingContext && lazy.pageKey(browser.currentURI) == e.key && this.actor(browser);
+          const actor = browser.browsingContext && lazy.KomodoSites.same(lazy.pageKey(browser.currentURI), e.page) && this.actor(browser);
           actor && actor != e.source && actor.load();
         }
       }
@@ -139,34 +157,45 @@ export const Komodo = {
     const pen = make("key", { id: "key_komodoPen", key: "P", modifiers: "alt" });
     pen.addEventListener("command", () => this.pen(win));
     keys.append(key, pen);
+    for (const [name, [id, letter]] of Object.entries(VIDEO_KEYS)) {
+      const k = make("key", { id, key: letter, modifiers: "alt" });
+      k.addEventListener("command", () => this.video(win, name));
+      keys.append(k);
+    }
     doc.body.append(keys); // where Firefox looks for keys that were changed in Settings
 
     const menu = doc.getElementById("contentAreaContextMenu");
     const line = make("menuseparator", { id: "context-komodo-separator" });
     const clip = make("menuitem", { id: "context-komodo-clip", label: "Save to Notes" });
     const draw = make("menuitem", { id: "context-komodo-pen", label: "Mark Up This Page" });
+    const part = make("menuitem", { id: "context-komodo-part", label: "Add to Parts List…" });
     const remind = make("menuitem", { id: "context-komodo-remind", label: "Remind Me About This Page…" });
     menu.insertBefore(line, doc.getElementById("inspect-separator"));
-    line.after(clip, draw, remind);
+    line.after(clip, draw, part, remind);
     menu.addEventListener("popupshowing", event => {
       if (event.target != menu) {
         return;
       }
       const cm = win.gContextMenu;
       const uri = win.gBrowser.currentURI;
-      const show = !!cm && !cm.onEditable && (uri.schemeIs("http") || uri.schemeIs("https"));
+      const show = !!cm && !cm.onEditable && (uri.schemeIs("http") || uri.schemeIs("https") || (uri.schemeIs("file") && this.isPdf(win.gBrowser.selectedBrowser)));
       line.hidden = clip.hidden = remind.hidden = !show;
       draw.hidden = !show || !this._markable(win);
+      part.hidden = !show || uri.schemeIs("file") || cm.onLink || !this.actor(win.gBrowser.selectedBrowser) || this.isPdf(win.gBrowser.selectedBrowser);
       if (show) {
         clip.label = cm.isContentSelected || cm.isTextSelected ? "Save Selection to Notes" : cm.onLink ? "Save Link to Notes" : "Save Page to Notes";
       }
     });
     clip.addEventListener("command", () => this._clip(win));
     draw.addEventListener("command", () => this.pen(win, true));
+    part.addEventListener("command", async () => {
+      const got = await this.actor(win.gBrowser.selectedBrowser)?.product().catch(() => null);
+      this.show(win, { savePart: got ?? { url: win.gBrowser.currentURI.spec, raw: null } });
+    });
     remind.addEventListener("command", () =>
       this.show(win, {
         view: "reminders",
-        remind: { title: win.gBrowser.contentTitle || win.gBrowser.currentURI.host, link: win.gBrowser.currentURI.spec },
+        remind: { title: win.gBrowser.contentTitle || win.gBrowser.currentURI.displaySpec, link: win.gBrowser.currentURI.spec },
       })
     );
     if (this.logo != "smoke") {
@@ -175,6 +204,10 @@ export const Komodo = {
     if (!win.browsingContext.usePrivateBrowsing) {
       win.gBrowser.addTabsProgressListener({
         onLocationChange: (browser, progress, _request, uri) => progress.isTopLevel && this._arrived(browser, uri),
+      });
+      win.gBrowser.addEventListener("pagetitlechanged", e => {
+        const key = lazy.pageKey(e.target.currentURI);
+        key && lazy.KomodoSites.retitle(key, e.target.contentTitle);
       });
       win.gBrowser.browsers.forEach(b => b.browsingContext && this._arrived(b, b.currentURI));
     }
@@ -193,14 +226,54 @@ export const Komodo = {
 
   /** Goes to a page, to a certain mark on it if there is one. where: "tab" or "current". */
   visit(win, key, mark, where) {
-    const open = win.gBrowser.browsers.find(b => b.browsingContext && lazy.pageKey(b.currentURI) == key);
+    const open = this._open(win, key);
     if (open) {
       win.gBrowser.selectedTab = win.gBrowser.getTabForBrowser(open);
       mark === null || this.actor(open)?.find(mark);
       return;
     }
     this._wanted = { key, mark };
-    win.openWebLinkIn(key, where, {});
+    this._go(win, key, where);
+  },
+
+  _open(win, key) {
+    const id = lazy.KomodoSites.known(key);
+    return win.gBrowser.browsers.find(b => b.browsingContext && lazy.KomodoSites.known(lazy.pageKey(b.currentURI)) == id);
+  },
+
+  _go(win, url, where) {
+    // Websites can't open files of yours, but you can.
+    url.startsWith("file:") ? win.openTrustedLinkIn(url, where) : win.openWebLinkIn(url, where, {});
+  },
+
+  open(win, key) {
+    return this._open(win, key);
+  },
+
+  go(win, url, where) {
+    this._go(win, url, where);
+  },
+
+  hint(win, id) {
+    this._hint(win, id);
+  },
+
+  /** A link to a PDF in your notes. It's found again if it was moved and opened since. */
+  async openPdf(win, url, where) {
+    const n = Number(/#(?:.*&)?page=(\d+)/.exec(url)?.[1]) || 0;
+    await lazy.KomodoSites.all().catch(() => {});
+    const key = lazy.KomodoSites.known(lazy.pageKey(url));
+    const open = this._open(win, key);
+    if (open) {
+      win.gBrowser.selectedTab = win.gBrowser.getTabForBrowser(open);
+      n && this.isPdf(open) && this.actor(open)?.page(n);
+      return;
+    }
+    this._go(win, n ? `${key}#page=${n}` : key, where);
+  },
+
+  isPdf(browser) {
+    return browser.browsingContext?.currentWindowGlobal?.documentPrincipal?.originNoSuffix == "resource://pdf.js";
   },
 
   /** The whole page with its marks, as a PNG. */
@@ -225,18 +298,29 @@ export const Komodo = {
     if (!key) {
       return;
     }
+    this._priced(browser, uri).catch(e => console.warn("Komodo: price", e));
     await lazy.KomodoSites.start();
     const known = browser.browsingContext?.currentWindowGlobal?.getExistingActor("KomodoMarks");
-    if ((lazy.KomodoSites.has(key) || known) && lazy.pageKey(browser.currentURI) == key) {
+    // A PDF has to be looked at first: it may have come from somewhere else.
+    if ((lazy.KomodoSites.has(key) || known || this.isPdf(browser)) && lazy.pageKey(browser.currentURI) == key) {
       const wanted = this._wanted?.key == key ? this._wanted.mark : null;
       this._wanted = null;
       this.actor(browser)?.load(wanted === null ? {} : { find: wanted });
     }
   },
 
+  /** You opened something that's on the parts list: note what it costs now. */
+  async _priced(browser, uri) {
+    const { spec } = uri;
+    if (/^https?:/.test(spec) && (await lazy.KomodoParts.knows(spec)) && browser.currentURI?.spec == spec) {
+      const got = await this.actor(browser)?.product({ settle: true });
+      got?.url == spec && (await lazy.KomodoParts.visited(spec, got.raw));
+    }
+  },
+
   _markable(win) {
     const browser = win.gBrowser.selectedBrowser;
-    return !win.browsingContext.usePrivateBrowsing && !!lazy.pageKey(browser.currentURI) && browser.documentContentType != "application/pdf" && !!this.actor(browser);
+    return !win.browsingContext.usePrivateBrowsing && !!lazy.pageKey(browser.currentURI) && !!this.actor(browser);
   },
 
   /** The pen's key as people write it: Alt+P unless it was changed. */
@@ -245,9 +329,24 @@ export const Komodo = {
     return (key && lazy.ShortcutUtils.prettifyShortcut(key)) || "";
   },
 
+  /** The key for something with a video, as people write it. */
+  videoKey(name) {
+    const key = this._topWindow()?.document.getElementById(VIDEO_KEYS[name][0]);
+    return (key && lazy.ShortcutUtils.prettifyShortcut(key)) || "";
+  },
+
+  /** Which video key this keypress is, if any. For notes, which hear it first. */
+  videoKeyIn(e) {
+    return e.altKey || /^F\d/.test(e.key) || e.ctrlKey ? (Object.keys(VIDEO_KEYS).find(name => this._isKey(e, VIDEO_KEYS[name][0])) ?? null) : null;
+  },
+
   /** Is this keypress the pen's? For notes, which hear it first. */
   isPenKey(e) {
-    const key = this._topWindow()?.document.getElementById("key_komodoPen");
+    return this._isKey(e, "key_komodoPen");
+  },
+
+  _isKey(e, id) {
+    const key = this._topWindow()?.document.getElementById(id);
     if (!key || (!key.getAttribute("key") && !key.getAttribute("keycode"))) {
       return false;
     }
@@ -264,16 +363,37 @@ export const Komodo = {
       browser.focus();
       this.actor(browser).pen(on);
     } else {
-      this._hint(win, win.browsingContext.usePrivateBrowsing ? "komodo-pen-private" : browser.documentContentType == "application/pdf" ? "komodo-pen-pdf" : "komodo-pen-nowhere");
+      this._hint(win, win.browsingContext.usePrivateBrowsing ? "komodo-pen-private" : "komodo-pen-nowhere");
+    }
+  },
+
+  /** A video key: play, skip, or write the time into your notes. */
+  async video(win, name) {
+    try {
+      if (name != "time") {
+        (await lazy.KomodoVideo.key(win, name)) || this._hint(win, "komodo-video-none");
+        return;
+      }
+      const m = await lazy.KomodoVideo.current(win);
+      if (!m || m.ad) {
+        this._hint(win, m ? "komodo-video-ad" : "komodo-video-none");
+        return;
+      }
+      await this.show(win, { time: m });
+    } catch (e) {
+      console.error("Komodo: video", e);
+      this._hint(win, "komodo-video-none");
     }
   },
 
   async _clip(win) {
     const cm = win.gContextMenu;
-    const url = win.gBrowser.currentURI.spec;
+    let url = win.gBrowser.currentURI.spec;
+    const n = this.isPdf(win.gBrowser.selectedBrowser) && (await this.actor(win.gBrowser.selectedBrowser)?.page().catch(() => 0));
+    url = n ? `${url.replace(/#.*/, "")}#page=${n}` : url;
     const md = s => s.replace(/\s+/g, " ").trim().replace(/[[\]]/g, "\\$&");
     const web = u => u.replace(/\(/g, "%28").replace(/\)/g, "%29").replace(/ /g, "%20");
-    const title = md(win.gBrowser.contentTitle || url);
+    const title = `${md(win.gBrowser.contentTitle || url)}${n ? `, p. ${n}` : ""}`;
     const picked = (cm.selectionInfo?.fullText || cm.selectedText || "").trim();
     const s = lazy.stamp();
     let text = "";

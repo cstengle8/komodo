@@ -8,11 +8,19 @@
  * Every mark holds on to words, pictures or equations of the page, so it finds
  * its place again when the window is resized or the page comes back changed.
  *
+ * PDFs are drawn on page by page instead, see KomodoPdf.
+ *
  * None of this is loaded for a page without marks until the pen comes out.
  */
 
 import * as Ink from "chrome://browser/content/komodo/KomodoInk.sys.mjs";
 import { ICONS } from "chrome://browser/content/komodo/icons.sys.mjs";
+
+const lazy = {};
+ChromeUtils.defineESModuleGetters(lazy, {
+  PdfPages: "chrome://browser/content/komodo/KomodoPdf.sys.mjs",
+  gather: "chrome://browser/content/komodo/shop.sys.mjs",
+});
 
 const NS = "http://www.w3.org/2000/svg";
 const HTML = "http://www.w3.org/1999/xhtml";
@@ -44,7 +52,7 @@ const CSS = `
   .b:hover { background: rgb(128 150 150 / .22); }
   .b.on { background: rgb(20 150 140 / .28); }
   .b svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-  .dot::before { content: ""; width: 14px; height: 14px; border-radius: 50%; background: var(--dot); }
+  .dot::before { content: ""; width: 14px; height: 14px; border-radius: 50%; background: var(--dot); box-shadow: 0 0 0 1px rgb(150 172 172 / .55); }
   .dot { width: 24px; }
   .width::before { content: ""; width: 16px; height: var(--thick); border-radius: 9px; background: currentColor; }
   .gap { width: 1px; height: 18px; margin: 0 5px; background: currentColor; opacity: .2; }
@@ -77,6 +85,7 @@ export class KomodoMarksChild extends JSWindowActorChild {
   #cost = 0;
   #sheet = null;
   #dead = false;
+  #pdf = null;
 
   get #win() {
     return this.contentWindow;
@@ -98,6 +107,21 @@ export class KomodoMarksChild extends JSWindowActorChild {
       case "find":
         this.#find(data);
         break;
+      case "pdf":
+        return this.#open();
+      case "paper":
+        return this.#source();
+      case "product":
+        return this.#product(data);
+      case "bytes":
+        return this.#pdf?.bytes() ?? null;
+      case "copied":
+        return this.#pdf?.isCopy(Ink.cleanMarks(data)) ?? false;
+      case "copy":
+        return this.#pdf.copy(this.#marks);
+      case "page":
+        data && this.#pdf?.go(data);
+        return this.#pdf?.page ?? null;
       case "size": {
         const { scrollWidth: width, scrollHeight: height } = this.#doc.scrollingElement ?? this.#doc.documentElement;
         return { width, height };
@@ -113,6 +137,59 @@ export class KomodoMarksChild extends JSWindowActorChild {
   didDestroy() {
     this.#dead = true;
     this.#unwatch();
+    try {
+      this.#pdf?.stop();
+    } catch {} // the page is already gone
+  }
+
+  /** The PDF viewer, once it shows something: what PDF is it? */
+  async #open() {
+    if (!this.#pdf) {
+      const pdf = new lazy.PdfPages(this.#win, () => this.#soon());
+      if (!(await pdf.ready(() => this.#dead))) {
+        return null;
+      }
+      this.#pdf ??= pdf;
+      this.#win.windowRoot.addEventListener("beforeprint", e => {
+        e.target == this.#doc || e.target == this.#win ? this.#hidden || !this.#marks.length || this.#pdf.print(this.#marks) : null;
+      }, true);
+    }
+    return { ...(await this.#pdf.info()), title: this.#doc.title };
+  }
+
+  /** What the page says about the paper on it: its <meta> tags, or the first page of the PDF. */
+  async #source() {
+    if (this.#doc.nodePrincipal.originNoSuffix == "resource://pdf.js") {
+      return (await this.#open()) && this.#pdf.paper();
+    }
+    if (this.#doc.readyState == "loading") {
+      await new Promise(done => this.#win.addEventListener("DOMContentLoaded", done, { once: true, mozSystemGroup: true }));
+    }
+    const meta = [];
+    for (const e of this.#doc.querySelectorAll("meta[name][content], meta[property][content]")) {
+      const name = e.getAttribute("name") ?? e.getAttribute("property");
+      if (/^(?:(?:bepress_)?citation_|dc(?:terms)?[.:]|prism[.:]|eprints[.:]|doi$|publication_doi$)/i.test(name)) {
+        meta.push([name.slice(0, 60), e.getAttribute("content").slice(0, 8000)]);
+      }
+      if (meta.length > 1500) {
+        break;
+      }
+    }
+    return { meta, title: this.#doc.title.slice(0, 500) };
+  }
+
+  /** What a store's page says about the thing it sells. settle: it may still be loading. */
+  async #product({ brief = false, settle = false } = {}) {
+    if (this.#doc.nodePrincipal.originNoSuffix == "resource://pdf.js") {
+      return null;
+    }
+    for (let i = 0; i < (settle ? 60 : 20) && this.#doc.readyState != "complete" && !this.#dead; i++) {
+      await new Promise(done => this.#win.setTimeout(done, 200));
+    }
+    if (settle) {
+      await new Promise(done => this.#win.setTimeout(done, 1200));
+    }
+    return this.#dead ? null : lazy.gather(this.#doc, this.#win, brief);
   }
 
   async #load({ key, marks, pen, find }) {
@@ -135,7 +212,9 @@ export class KomodoMarksChild extends JSWindowActorChild {
     this.#shown.forEach(o => o.g.remove());
     this.#shown.clear();
     this.#lost = "";
-    if (this.#marks.length) {
+    if (this.#pdf) {
+      this.#draw();
+    } else if (this.#marks.length) {
       this.#attach();
       this.#look(true);
       this.#watchPage();
@@ -326,6 +405,10 @@ export class KomodoMarksChild extends JSWindowActorChild {
 
   /** Looks up every mark that isn't holding on to anything right now. */
   #look(all = false) {
+    if (this.#pdf) {
+      this.#draw();
+      return;
+    }
     this.#stopTimer();
     const todo = this.#marks.filter(m => m.mode != "page" && (all || !this.#refs.get(m)?.every(p => p.every(r => !r || this.#whole(r)))));
     if (todo.length) {
@@ -352,7 +435,7 @@ export class KomodoMarksChild extends JSWindowActorChild {
   }
 
   #watchPage() {
-    if (this.#watch) {
+    if (this.#watch || this.#pdf) {
       return;
     }
     const [win, doc] = [this.#win, this.#doc];
@@ -472,6 +555,14 @@ export class KomodoMarksChild extends JSWindowActorChild {
   }
 
   #draw() {
+    if (this.#dead || !this.#win) {
+      return;
+    }
+    if (this.#pdf) {
+      this.#pdf.draw(this.#hidden ? [] : this.#marks);
+      this.#win.requestIdleCallback(() => this.#dead || this.#pdf.prepare(this.#marks).catch(() => {}));
+      return;
+    }
     if (!this.#ui) {
       return;
     }
@@ -537,6 +628,11 @@ export class KomodoMarksChild extends JSWindowActorChild {
   #find(i) {
     const m = this.#marks[i];
     this.#hidden = false;
+    if (this.#pdf) {
+      this.#draw();
+      m && this.#pdf.find(m);
+      return;
+    }
     this.#look();
     const r = this.#refs.get(m)?.[0].find(Boolean);
     if (r) {
@@ -609,7 +705,7 @@ export class KomodoMarksChild extends JSWindowActorChild {
     this.#dress();
     this.#doc.activeElement?.blur?.();
     win.focus();
-    this.#sheet = `data:text/css,${encodeURIComponent("* { cursor: crosshair !important; user-select: none !important; touch-action: pan-x pan-y pinch-zoom !important; }")}`;
+    this.#sheet = `data:text/css,${encodeURIComponent(this.#pdf ? "#viewerContainer, #viewerContainer * { cursor: crosshair !important; user-select: none !important; touch-action: pan-x pan-y pinch-zoom !important; }" : "* { cursor: crosshair !important; user-select: none !important; touch-action: pan-x pan-y pinch-zoom !important; }")}`;
     win.windowUtils.loadSheetUsingURIString(this.#sheet, win.windowUtils.USER_SHEET);
     const root = win.windowRoot;
     const mouse = e => this.#guard(e);
@@ -631,7 +727,7 @@ export class KomodoMarksChild extends JSWindowActorChild {
     this.#watchPage();
     this.#draw();
     // Reads the page while the hand is still on its way, so the first stroke doesn't wait for it.
-    win.requestIdleCallback(() => this.#on && !this.#dead && (this.#page ??= this.#fresh()));
+    this.#pdf || win.requestIdleCallback(() => this.#on && !this.#dead && (this.#page ??= this.#fresh()));
     this.sendAsyncMessage("pen", true);
   }
 
@@ -686,7 +782,7 @@ export class KomodoMarksChild extends JSWindowActorChild {
     for (const b of this.#ui.buttons) {
       const on = b.tool ? b.tool == s.tool : b.color !== undefined ? s.tool != "eraser" && s[s.tool] == b.color : false;
       b.el.classList.toggle("on", on);
-      b.color !== undefined && b.el.style.setProperty("--dot", Ink.COLORS[b.color][dark ? "dark" : "light"]);
+      b.color !== undefined && b.el.style.setProperty("--dot", Ink.COLORS[b.color][dark && !this.#pdf ? "dark" : "light"]);
       b.width && b.el.style.setProperty("--thick", `${[2, 4, 7][s.size]}px`);
     }
   }
@@ -732,6 +828,11 @@ export class KomodoMarksChild extends JSWindowActorChild {
   #guard(e) {
     const { documentElement: d } = this.#doc;
     const bar = e.clientX >= d.clientWidth && d.clientWidth && this.#win.innerWidth > d.clientWidth;
+    // The PDF viewer's own buttons still work: other pages, zoom, search.
+    if (this.#pdf && !this.#stroke && !this.#press && !this.#over(e) && !this.#pdf.inside(e.clientX, e.clientY)) {
+      this.#tip(null);
+      return;
+    }
     if (!e.isTrusted || (bar && !this.#stroke) || (e.type.startsWith("touch") && !this.#stroke)) {
       return;
     }
@@ -786,7 +887,7 @@ export class KomodoMarksChild extends JSWindowActorChild {
   }
 
   #keys(e) {
-    if (!e.isTrusted) {
+    if (!e.isTrusted || (this.#pdf && /^(input|select|textarea)$/.test(this.#doc.activeElement?.localName))) {
       return;
     }
     const key = e.key.toLowerCase();
@@ -817,10 +918,14 @@ export class KomodoMarksChild extends JSWindowActorChild {
     }
     const erase = this.#set.tool == "eraser" || e.button == 2 || e.button == 5;
     const t = this.#set.tool == "hi" ? "hi" : "pen";
+    const page = this.#pdf?.at(e.clientX, e.clientY);
+    if (this.#pdf && !page) {
+      return;
+    }
     const under = this.#aside(() => this.#doc.elementFromPoint(e.clientX, e.clientY));
     this.#stroke = {
       pointer: e.pointerId, erase, wiped: [], pen: e.pointerType == "pen",
-      dark: this.#ground(under).dark,
+      page, dark: !page && this.#ground(under).dark,
       s: { t, c: this.#set[t], w: Ink.SIZES[t][this.#set.size], p: [], f: [] },
     };
     this.#add(e);
@@ -886,7 +991,7 @@ export class KomodoMarksChild extends JSWindowActorChild {
     this.#stroke = null;
     k.pen || delete k.s.f;
     k.s.id = Ink.newId();
-    this.#commit(k.s);
+    k.page ? this.#paper(k.s, k.page) : this.#commit(k.s);
     this.#draw();
     this.#ui.live.replaceChildren();
   }
@@ -895,6 +1000,14 @@ export class KomodoMarksChild extends JSWindowActorChild {
     const n = Math.max(1, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / 4));
     for (let i = 0; i <= n; i++) {
       const [x, y] = [x0 + ((x1 - x0) * i) / n, y0 + ((y1 - y0) * i) / n];
+      if (this.#pdf) {
+        for (const [m, s] of this.#pdf.hits(this.#marks, x, y, 7)) {
+          this.#stroke.wiped.push([m, s, this.#marks.indexOf(m), m.strokes.indexOf(s)]);
+          this.#take(m, s);
+          this.#soon();
+        }
+        continue;
+      }
       for (const [m, o] of [...this.#shown]) {
         for (const s of [...m.strokes]) {
           if ((o.runs?.get(s) ?? [s]).some(r => Ink.hits(r, x - o.dx, y - o.dy, 7))) {
@@ -1020,6 +1133,32 @@ export class KomodoMarksChild extends JSWindowActorChild {
       undo: () => this.#take(m, stroke),
     });
     this.#last = { mark: m, time: Date.now(), b: Ink.bounds([s]), loose: ["pin", "side", "page"].includes(m.mode) || (meant?.on ?? false) };
+  }
+
+  /** On a PDF: the stroke stays where it is, and only what it's about has to be found out. */
+  #paper(drawn, page) {
+    const s = this.#pdf.take(page, drawn);
+    const b = Ink.bounds([s]);
+    const last = this.#last;
+    let m = null;
+    if (last && last.mark.page == page && Date.now() - last.time < 5000 && s.t != "hi" && this.#marks.includes(last.mark) && this.#pdf.small(page, b, 46)) {
+      // More of the same writing, or the head of an arrow.
+      m = last.loose && this.#pdf.near(page, b, last.b, 34, 26) ? last.mark : last.ends?.some(e => this.#pdf.near(page, b, e, 34, 26)) ? last.mark : null;
+    }
+    const more = !!m;
+    m ??= { kind: "pdf", page, ...this.#pdf.about(page, s), strokes: [] };
+    this.#run({
+      do: () => {
+        m.strokes.push(s);
+        this.#marks.includes(m) || this.#marks.push(m);
+      },
+      undo: () => this.#take(m, s),
+    });
+    const spot = i => ({ x0: s.p.at(i), x1: s.p.at(i), y0: s.p.at(i + 1), y1: s.p.at(i + 1) });
+    this.#last = {
+      mark: m, time: Date.now(), b, loose: ["pin", "page"].includes(m.mode),
+      ends: more ? last.ends : m.mode == "link" ? [spot(0), { x0: s.p.at(-2), x1: s.p.at(-2), y0: s.p.at(-1), y1: s.p.at(-1) }] : null,
+    };
   }
 
   #commit(s) {
