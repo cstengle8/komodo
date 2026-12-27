@@ -1,0 +1,155 @@
+name: Build for Linux
+
+on:
+  schedule:
+    - cron: "53 5,17 * * *" # look for a new Firefox twice a day
+  push:
+    branches: [main]
+    paths: ["branding/**", "theme/**", "settings/**", "scripts/**", "config.env", ".github/workflows/linux.yml"]
+  workflow_dispatch:
+    inputs:
+      attempt:
+        description: Leave at 1
+        default: "1"
+      fast:
+        description: 1 for the optimized kind, 0 for the plain kind
+        default: "1"
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: linux
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  ATTEMPT: ${{ inputs.attempt || '1' }}
+
+# The steps themselves are in scripts/linux/ci.sh.
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.start.outputs.build }}
+      tag: ${{ steps.start.outputs.tag }}
+      version: ${{ steps.start.outputs.version }}
+      release: ${{ steps.start.outputs.release }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: start
+        run: bash scripts/linux/ci.sh start
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 358
+    outputs:
+      done: ${{ steps.compile.outputs.done }}
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      RELEASE: ${{ needs.check.outputs.release }}
+      SAFEBROWSING_KEY: ${{ secrets.SAFEBROWSING_KEY }}
+      FAST: ${{ (inputs.fast || '1') == '1' && '1' || '' }}
+      SCCACHE_DIR: /home/runner/sccache
+      SCCACHE_CACHE_SIZE: 5G
+      SCCACHE_IDLE_TIMEOUT: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Make room, install tools
+        run: bash scripts/linux/ci.sh room
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/sccache
+          key: linux-sccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: linux-sccache-
+      - uses: actions/cache/restore@v4
+        id: profile
+        with:
+          path: /home/runner/profile
+          key: linux-profile-${{ needs.check.outputs.version }}
+      - name: Get Firefox and turn it into this browser
+        id: setup
+        run: bash scripts/linux/ci.sh setup
+      - name: Keep the profile for next time
+        if: steps.profile.outputs.cache-hit != 'true' && steps.setup.outputs.profile == 'yes'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/profile
+          key: linux-profile-${{ needs.check.outputs.version }}
+      - name: Compile
+        id: compile
+        run: bash scripts/linux/ci.sh compile
+      - name: Save finished work for next time
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/sccache
+          key: linux-sccache-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Throw out older saved work
+        if: always()
+        continue-on-error: true
+        run: bash scripts/linux/ci.sh tidy
+      - name: Out of time, go again
+        if: steps.compile.outcome == 'success' && steps.compile.outputs.done != 'true'
+        run: bash scripts/linux/ci.sh again "${{ steps.compile.outputs.fast }}"
+      - name: Package
+        if: steps.compile.outputs.done == 'true'
+        run: bash scripts/linux/ci.sh package
+      - uses: actions/upload-artifact@v4
+        if: steps.compile.outputs.done == 'true'
+        with:
+          name: linux
+          path: /home/runner/out
+          retention-days: 7
+
+  test:
+    needs: [check, build]
+    if: needs.build.outputs.done == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: linux
+          path: /home/runner/out
+      - name: Install and use it on Debian, Ubuntu and Arch
+        run: bash scripts/linux/ci.sh try
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-screenshots
+          path: /home/runner/out/pics
+          if-no-files-found: ignore
+
+  publish:
+    needs: [check, build, test]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      RELEASE: ${{ needs.check.outputs.release }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: linux
+          path: /home/runner/out
+      - run: bash scripts/linux/ci.sh publish
+
+  alert:
+    needs: [check, build, test, publish]
+    if: failure()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - env:
+          RESULTS: "check: ${{ needs.check.result }}, build: ${{ needs.build.result }}, test: ${{ needs.test.result }}, publish: ${{ needs.publish.result }}"
+        run: bash scripts/linux/ci.sh warn
