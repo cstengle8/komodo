@@ -454,10 +454,13 @@ export const Komodo = {
   },
 
   async applyLogo(live) {
-    if (AppConstants.platform != "win") {
-      return;
-    }
     try {
+      if (AppConstants.platform == "linux") {
+        await this._menuEntry();
+      }
+      if (AppConstants.platform != "win") {
+        return;
+      }
       if (live || this.logo != "smoke") {
         for (const win of Services.wm.getEnumerator("navigator:browser")) {
           await this._windowIcon(win);
@@ -488,6 +491,25 @@ export const Komodo = {
     };
     const icon = await load(`icon-${this.logo}.png`);
     Cc["@mozilla.org/windows-ui-utils;1"].getService(Ci.nsIWindowsUIUtils).setWindowIcon(win, icon, icon);
+  },
+
+  /** Linux: the app menu entry that the installer made. It has an icon for each logo. */
+  async _menuEntry() {
+    const home = Services.dirsvc.get("Home", Ci.nsIFile).path;
+    const data = Services.env.get("XDG_DATA_HOME") || PathUtils.join(home, ".local", "share");
+    const file = PathUtils.join(data, "applications", `${AppConstants.MOZ_APP_NAME}.desktop`);
+    if (!(await IOUtils.exists(file))) {
+      return false;
+    }
+    const old = await IOUtils.readUTF8(file);
+    const line = `Icon=${AppConstants.MOZ_APP_NAME}-${this.logo}`;
+    const text = old.replace(new RegExp(`^Icon=${AppConstants.MOZ_APP_NAME}-(?:${LOGOS.join("|")})$`, "m"), line);
+    if (text == old) {
+      return false;
+    }
+    // Written in place: it stays the same file to the desktop, and stays runnable.
+    await IOUtils.writeUTF8(file, text);
+    return true;
   },
 
   /** Points the Start menu and desktop shortcuts at the chosen logo. */

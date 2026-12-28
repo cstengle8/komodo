@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Turn a Firefox source checkout into this browser.
 
-usage: apply.py FIREFOX_DIR OWNER/REPO
+usage: apply.py FIREFOX_DIR OWNER/REPO     (TARGET=linux in the environment for Linux)
 
 Every edit checks that the text it expects is really there, so if Mozilla
 changes something this stops with a clear message instead of quietly shipping
 a half-patched browser.
 """
+import os
 import re
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parent.parent
 SRC = Path(sys.argv[1]).resolve()
 REPO = sys.argv[2]
+LINUX = os.environ.get("TARGET", "windows") == "linux"
 CONF = dict(
     line.replace('"', "").split("=", 1)
     for line in (ROOT / "config.env").read_text(encoding="utf-8").split("\n")
@@ -123,7 +125,7 @@ def branding():
 
     b = f"browser/branding/{BIN}/"
     (BRAND / "configure.sh").write_text(f'MOZ_APP_DISPLAYNAME="{NAME}"\n', encoding="utf-8")
-    page = f"https://github.com/{REPO}/releases/latest"
+    page = f"https://github.com/{REPO}/releases/" + ("tag/linux" if LINUX else "latest")
     edit(b + "pref/firefox-branding.js", "https://nightly.mozilla.org", page, 2)
     edit(b + "branding.nsi", "Mozilla Developer Preview", NAME, 2)
     edit(b + "branding.nsi", '"mozilla.org"', f'"{NAME}"')
@@ -337,7 +339,7 @@ def settings():
     old = re.findall(r"^URL=https://@MOZ_APPUPDATE_HOST@/.*$", ini, re.M)
     if len(old) != 1:
         sys.exit("PATCH FAILED: update address not found in application.ini.in")
-    edit("build/application.ini.in", old[0], f"URL=https://github.com/{REPO}/releases/latest/download/update.xml")
+    edit("build/application.ini.in", old[0], f"URL=https://github.com/{REPO}/releases/{'download/linux' if LINUX else 'latest/download'}/update.xml")
 
     # Registry and start menu names, so it never collides with real Firefox.
     nsi = "browser/installer/windows/nsis/defines.nsi.in"
@@ -364,9 +366,52 @@ def settings():
     print("settings done")
 
 
+# ---- Linux --------------------------------------------------------------------
+
+def linux():
+    # The app menu's icons, one per logo and size. The installer puts them in place.
+    folder = SRC / "browser/app/distribution/logos"
+    folder.mkdir(exist_ok=True)
+    small = ROOT / "branding/icon-small.png"
+    normal = master()
+    sets = {"smoke": (normal, Image.open(small).convert("RGBA") if small.exists() else normal)}
+    for big in sorted((ROOT / "branding/logos").glob("*.png")):
+        if not big.stem.endswith("-small"):
+            tiny = big.with_name(f"{big.stem}-small.png")
+            large = Image.open(big).convert("RGBA")
+            sets[big.stem] = (large, Image.open(tiny).convert("RGBA") if tiny.exists() else large)
+    names = []
+    for logo, (large, tiny) in sets.items():
+        for n in (32, 48, 64, 128, 256):
+            names.append(f"{BIN}-{logo}-{n}.png")
+            (tiny if n <= 48 else large).resize((n, n), Image.LANCZOS).save(folder / names[-1])
+    line = 'FINAL_TARGET_FILES.distribution += ["policies.json"]\n'
+    edit(
+        "browser/app/distribution/moz.build", line,
+        line + "FINAL_TARGET_FILES.distribution.logos += [\n" + "".join(f'    "logos/{n}",\n' for n in sorted(names)) + "]\n",
+    )
+    # The updater runs on its own, and has to find the browser's libraries next to
+    # it. Without this, browsers download updates and then can't put them in.
+    line = "if link_with_nss:\n    USE_LIBS += [\n"
+    edit(
+        "toolkit/mozapps/update/updater/updater-common.build", line,
+        'if CONFIG["OS_ARCH"] == "Linux":\n    LDFLAGS += ["-Wl,-rpath,$ORIGIN"]\n\n' + line,
+    )
+    # Settings talks about the Start menu and the taskbar otherwise.
+    words = SRC / "browser/locales/en-US/browser/preferences/preferences.ftl"
+    text = words.read_text(encoding="utf-8")
+    new, found = re.subn(r"(komodo-logo-group =\n    \.label = Logo\n    \.description = ).*", r"\1Changes the menu button and the icon in your app menu.", text)
+    if found != 1:
+        sys.exit("PATCH FAILED: the logo setting's description")
+    words.write_text(new, encoding="utf-8", newline="\n")
+    print("linux done")
+
+
 branding()
 theme()
 sidebar()
 web_name()
 settings()
+if LINUX:
+    linux()
 print(f"{NAME} is ready to build")

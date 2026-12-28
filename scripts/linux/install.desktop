@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Install @NAME@
+Comment=Downloads and installs @NAME@
+Exec=bash -c "curl -fsSL https://github.com/@REPO@/releases/download/linux/install.sh | bash; echo; read -rp 'Press Enter to close this window. '"
+Icon=system-software-install
+Terminal=true
+Categories=Network;
